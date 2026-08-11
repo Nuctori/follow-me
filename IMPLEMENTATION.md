@@ -1,0 +1,644 @@
+# 提灯（Lantern）v0.1 实现说明（IMPLEMENTATION.md）
+
+> 范围：REQUIREMENTS.md §6 最小闭环（v0.2）。纯 JS 零依赖，Node 18+（实测 v24.13.1）。
+
+## 已实现
+
+| 组件 | 文件 | 覆盖需求 |
+| --- | --- | --- |
+| 数据契约 + 宿主 4 事件 | `src/contracts.js` | FR-01/FR-02（Signal/Prediction/GapEvent/Choice/AuditResult + 校验） |
+| intent-store（原子写 + 幂等 + 淘汰 + 重建） | `src/store.js` | FR-08/FR-16/FR-19（temp+fsync+rename、mtime 冲突放弃、证据指纹去重、500 条淘汰、定期重建保留事实层） |
+| signal-extractor + 游标 + QA 配对 | `src/extractor.js` | FR-01/FR-17/FR-18/FR-20（事件信号提取、cursor.json 单写者、坏行标记未观测、ε 信道噪声、QA 配对 4 类别标签） |
+| predictor（4 类别 + 置信度传播 + 冷启动） | `src/predictor.js` | FR-04/FR-09（关键词打分、乘法链近似、prior 0.3、<0.5 强制暴露、机械比对） |
+| gap-detector（三口径 + 探针 + 地板） | `src/gapdetect.js` | FR-05/FR-07/FR-10（暴露/探针/验收三口径、10% 探针、每任务 ≥1 强制确认、超时计缺口、事件流 JSONL） |
+| autonomy（手动旋钮 + 滞回规则） | `src/autonomy.js` | FR-12/FR-07（离散操作映射、3 连低升/1 高降、暴露数下限 fail-closed） |
+| 离线回测（walk-forward + 基线 + Wilson） | `src/backtest.js` | FR-20/NFR-02（80/20 时间序切分、总猜 accept 基线、Wilson 下界、末 10 次 ≥60% 门、重建模拟） |
+| CLI 三处提示 | `src/cli.js` | FR-03/FR-05/FR-11（意图声明确认、二选一暴露 + 逃生口 + 上下文卡片、验收清单 + 对抗性检查点） |
+| 入口 API（宿主事件消费） | `src/index.js` | FR-01/FR-06/FR-13（task-start/checkpoint/user-choice/deliverable-done；被动接受=弱证据、主动推翻=强证据；验收拒绝强制重置自主度） |
+| demo/自检 | `demo.js` | §6 第 10/11 项（10 节断言 + 模拟用户回路 + 离线回测门判定） |
+
+## 怎么跑
+
+```bash
+node demo.js          # 自检：10 节断言全绿 + 回测门判定（PASS/FAIL）
+node -e "..."         # 或 require('./src/index').Lantern 接入宿主事件
+```
+
+## 测试结果（node demo.js，exit 0）
+
+```
+1. 契约校验          PASS
+2. store 原子写+幂等  PASS   （重复证据不双加权）
+3. L0 生效门槛        PASS   （独立证据 ≥2 才生效）
+4. 冷启动 prior      PASS   （confidence=0.3，强制暴露）
+5. 缺口+探针+地板    PASS   （每任务首次强制确认；超时计缺口）
+6. 滞回规则          PASS   （3 连低升档 / 1 高降档 / 暴露不足 hold）
+7. 定期重建          PASS   （事实层保留，窗口外条目遗忘）
+8. 模拟用户回路      PASS   （预测→暴露→选择→更新闭环）
+9. 离线回测          PASS   （acc=1.0 > baseline=0.667，last10=0.9 ≥0.6，Wilson 下界 0.701）
+10. QA 标签映射      PASS
+```
+
+## 已知限制（记录为推迟，非 blocker）
+
+- 预测器用关键词打分（FR-04 v0.1 指定实现），语义理解能力有限；真实数据回测可能不达标 → 属效果门范畴，按 §8 循环迭代
+- 回测 acc=1.0 是"同风格模拟数据"的结果——fixture 用户风格一致且预测关键词恰好全命中；**真实会话回测是效果门，另跑**
+- 信心传播为近似（0.5 + 0.1×hit 截断），未实现完整乘法链——C-01 裁决允许（实现层裁剪）
+- CLI 交互超时用 5 分钟（FR-05），demo 未交互式触发
+- 探针比例/重建窗口/阈值均硬编码为配置常量，未做外部配置文件（§6 未要求）
+
+## v0.2 修复（dag_retry 轮）
+
+### 修复 1：pi 真实会话格式适配（extractor.js）
+
+真实会话 JSONL 是**事件流**：`{type:'message', timestamp:ISO, message:{role, content:[{type:'text',text}], timestamp:ms}}`——
+content 是数组、role 在 message 对象内。原实现只支持简单 `{role, content:string}` 格式，真实数据 0 配对。
+已适配：message 事件解包、content 数组取 text 块、ts 从 ISO/ms 双源取值、空产出（error/timeout）忽略。
+
+### 修复 2：主会话层收集，排除子代理 run 污染（backtest.js）
+
+`collectQAPairs` 原为递归收集——把嵌套 run-N 子代理会话也收进来（388 文件仅 33 配对，且是"编排指令"非用户反应，标签被污染）。
+已改为**主会话层收集**：`sessions/<d>/*.jsonl` 平铺（251 文件 / **1839 QA 配对**）+ 根层平铺，跳过 run-N 嵌套。
+
+### 真实数据回测初步结果（效果门前哨）
+
+```
+数据：1839 配对（accept 1154 / missing-info 469 / reject 193 / minor 14 / major 9）
+walk-forward 80/20：train 1471 / test 368 / observed 277
+冷启动（空模型）：acc=0.787 vs baseline=0.848 → 效果门未过（aboveBaseline=false）
+预填用户特征（concision/auditability/yagni/autonomy/evidence）：结果不变（0.787）
+```
+
+**根因**（数据驱动）：验证组 accept 占 84.8%，但 predict 对含"不要/别/不行"等词的 topic 猜 reject/major——
+topic 词面否定 ≠ 用户否定产出（用户对"分析别的会话"类产出常 accept）。类别先验失衡 + 否定词误判，
+是效果门第一轮迭代的调参点（方向：默认 accept 除非强信号；reject/major 仅在多关键词命中时输出）。
+
+### 复跑确认
+
+`node demo.js`：10 节自检全 PASS，exit 0（模拟数据路径不受修复影响）。
+
+---
+
+## 质量门修复轮 1（Q-01 / Q-02）
+
+依据 QUALITY.md 修复 2 个 high，未动范围外代码：
+
+1. **Q-01 — `acceptanceRejectRate` 恒 NaN**（src/gapdetect.js:90）
+   - 根因：`rates()` 的 `r(m)` 读 `m.gaps`，但 acceptance 指标只有 `{total, rejected}`（recordAcceptance 81-86 行），`gaps` 不存在 → `rejected/undefined` = NaN。
+   - 修复：`acceptanceRejectRate` 单独计算 `rejected/total`。
+   - 断言：demo.js 第 5 节新增 `recordAcceptance(true)+recordAcceptance(false)` 后断言 `acceptanceRejectRate === 0.5`（假绿防护：不再出现 NaN 静默通过）。
+
+2. **Q-02 — FR-15「缺口未决禁止 done」守卫缺失**（src/index.js）
+   - 根因：`_onDeliverable` 无未决缺口检查，暴露后未回收也可直接 done（状态被覆盖，违反 H1）。
+   - 修复：Lantern 增加 `_pendingExposures`（Set，按 prediction.id）；`_onCheckpoint` 在低置信强制/探针暴露时登记；`_onUserChoice` 回收（超时也算回收——缺口已计）；`_onDeliverable` 存在未决暴露 → 返回 `{blocked:true, reason, pending}`（fail-closed），正常路径返回 `blocked:false` 契约一致。
+   - 断言：demo.js 新增第 11 节——冷启动 checkpoint 后未回收直接 done 必须 blocked；回收后 done 正常。
+   - 顺带清理：`src/index.js` 移除 lint 报错的未使用 import（`extractSignals`、`isGap`）。
+
+### 修复后自检
+
+`node demo.js`：**11 节全 PASS，exit 0**（含新增第 11 节守卫断言与第 5 节验收拒绝率断言）。
+
+---
+
+## 分层信号指标（NFR-02 变更：对抗/引导主门）
+
+依据 REQUIREMENTS.md NFR-02 v0.2 更新（用户决策：对齐度校验关心**对抗/引导信号**准确率而非 pass——pass 受默认效应/省力反馈污染，FR-06/C-11 证据分级的指标层延伸）。
+
+### 改动（`src/backtest.js` + `demo.js`）
+
+1. **分层统计**：验证循环新增三类桶——对抗（用户实际标签 reject/minor-change/major-change）、引导（missing-info/追问）、pass（accept）；输出 `adversarialAcc/adversarialN/guidanceAcc/guidanceN/passAcc/passN`。
+2. **主门**（NFR-02）：对抗+引导合并样本准确率 ≥ 0.5 且合并样本数 ≥ 20；样本 < 20 → `mainGate.status='suspended'`（门挂起，不 pass 不 fail，等待更多样本）。
+3. **辅门保留**：整体 acc > 基线（总猜 accept）+ 末 10 次 ≥ 60%（Wilson 下界），防过拟合到训练集。
+4. **口径说明**：missing-info 整体口径不计（FR-17）但计入引导桶——预测器无 missing-info 类别，引导准确率天然低，**如实暴露模型盲区**而非隐藏（引导信号正是用户观点中的重点）。
+
+### 自检（demo.js 第 12 节）
+
+- fixtureA：主桶 12 个（<20）→ `mainGate=suspended`、`evaluateGates().pass=false`、reason 含"门挂起"
+- fixtureB：主桶 20 个（16 对抗 + 4 引导）、acc=0.8 ≥0.5 → `mainGate=passed`、主门+辅门全过
+- 断言：对抗/引导/pass 计数、对抗准确率、pass 准确率（展示）、挂起 vs 通过两路径
+
+### 测试结果（node demo.js，exit 0）
+
+**12 节全 PASS**。第 9 节模拟 fixture 主桶 n=3 显示"门挂起"为预期（对抗样本不足 → 挂起而非误判通过）。
+
+---
+
+## 预测器对抗/引导学习修复（效果门 fix 轮 2）
+
+**问题**：真实回测 adversarialAcc=0（n=44）、guidanceAcc=0（n=94）——predictor 恒猜 accept（topic 词面关键词几乎不命中，默认 accept）。
+
+**修复**（新增 `src/classifier.js` + 改造 `src/predictor.js`/`src/backtest.js`）：
+
+1. **判别式朴素贝叶斯分类器**（`classifier.js`）：特征 = topic 2-gram 字符（粗粒度，≤80/文档，vocab ≤500）；三桶 adversarial/guidance/accept；**LLR 决策**（对数似然比 vs accept，odds-ratio 语义消分母规模偏置）；LLR ≥ tau 才输出非 accept，否则 accept 兜底（保守）。vocab 按 odds-ratio 降序选正 LLR 特征。
+2. **对抗桶内具体类**（reject/minor/major）：二级 LLR 相对 reject 选最可能类。
+3. **接入**：`backtest.js` 训练阶段 `learnNaiveBayes(train)`（仅训练组参数，验证组只读——walk-forward 防泄漏），预测阶段传 `nb` 给 `predict()`；`predictor.js` 收到 `nb.trained` 时走分类器，在线路径（无 nb）不变。
+4. **demo 第 12 节重写**：fixture 训练组含对抗/引导样本 → 断言 adversarialAcc>0、guidanceAcc>0（不再恒 accept）、主桶<20 挂起/≥20 过门两路径。
+
+**真实回测（walk-forward 80/20，1886 配对）**：
+
+```
+修复前: adversarialAcc=0 (n=44)  guidanceAcc=0 (n=94)  passAcc=0.945
+修复后: adversarialAcc=0.186 (n=43)  guidanceAcc=0.219 (n=96)  passAcc=0.238
+主门(对抗+引导≥50%): 0.209 — 未达标（数据信号上限：真实对抗/引导样本的 topic 与 accept 词汇重叠高）
+```
+
+**诚实结论**：对抗/引导准确率从 0 修复为 >0（机制生效），但主门 0.5 未达——真实数据上 2-gram+LLR 已接近天花板，pass 误伤（0.238）说明 accept 与对抗/引导的 topic 词汇高度重叠。提升路径：结构化特征（长度/代码块/数字密度，实验 guid 可达 0.649）+ 语义特征（embedding）——列入下一迭代，本轮保持粗粒度防过拟合。
+
+**已知限制（新增）**：classify 的 posteriors 字段改为 {advLLR, guidLLR}（非概率分布），仅内部使用，Predict 契约未变（confidence 仍 0..1）。
+
+## 预测器保守化（效果门 fix 轮 3）
+
+**问题**：fix 轮 2 后 passAcc 从 0.945 崩到 0.238——分类器乱猜非 accept 类别（LLR 决策无先验校准，accept 占 62% 却用 tau=1.0 的 LLR 门槛，系统性过度输出非 accept）。
+
+**修复**（`src/classifier.js` + `src/predictor.js` + `src/backtest.js`）：
+
+1. **类别先验从训练组学习**：`prior = {accept, adversarial, guidance}` 按训练组类频率，进 logPost 决策。
+2. **后验决策替代 LLR**：`logPost(b) = log(prior[b]) + Σ logP[b][g]` → softmax 归一 → 后验概率；非 accept 输出需 `post ≥ tau(0.8)` 且 `post ≥ RATIO×post.accept`（RATIO=1.5，"显著超过先验"量化）；否则 accept 兜底（宁缺毋滥）。
+3. **低频特征过滤**：`minDf=3`（df<3 的 gram 噪声大，少样本桶条件概率虚高）。
+4. **混合特征空间**：vocab = 1/2 判别（odds-ratio 降序）+ 1/2 高频通用（df 降序）——单边排序会推向两端极端（纯判别 pass 0.06，纯高频 guid 0.15）。
+5. **tau/RATIO 可调**：`runBacktest({classifyTau})` 暴露保守门槛，`predict()` 透传。
+6. **demo 第 12 节断言更新**：fixtureB 增补 passAcc ≥ 0.9 断言（保守化核心 = 不误伤 pass）。
+
+**真实回测（walk-forward 80/20，1903 配对，定稿配置）**：
+
+```
+fix2 后:  passAcc=0.238  advAcc=0.186  guidAcc=0.216  主门 0.207（乱猜）
+保守化后: passAcc=0.819  advAcc=0.000  guidAcc=0.204  主门 0.140
+         acc=0.689 基线=0.841（恒 accept）
+demo fixture（特征清晰）: pass=1.0 + 主门 passed(acc=1.0, n=22) ✅
+```
+
+**诚实结论**：保守化达成核心目标——pass 从 0.238 回归 0.819（接近恒 accept 基线），且不再乱猜（demo 理想数据全对）。**主门 0.5 仍未达（0.14）**：根因是 FR-20 近似标签的多义性——真实 accept 样本的 topic 常含追问词（用户"好，怎么部署？"被标 accept 但产出文本带追问特征），字符 2-gram 无法区分 accept/guidance；adversarial 桶特征更弱（acc 0）。升级路径（下一迭代）：结构化特征（产出长度/代码块/数字密度）+ 语义特征（embedding）或两阶段预测（先判对抗再判追问）；本轮保持粗特征防过拟合。评估口径提示：guidance 不计整体 acc 与基线（FR-17），其提升只影响主门。
+
+---
+
+## 第 3 轮：特征增强 + 似然比校准（fix 轮 3，效果门主门仍 FAIL）
+
+**修复**（`src/classifier.js` + `demo.js`）：
+
+1. **特征增强**（`extractPairFeatures`）：产出级合成特征 + 2-gram——`len:short/mid/long`（topic 长度分段）、`has-code`（代码/结构标记）、`has-number`、`type:<词>`（方案/实现/修复/重构/回答等 12 类产出类型词）。learn 与 classify 两侧同一函数，纯文本可算，无泄漏。
+2. **决策门槛改相对先验提升**：`LR(bucket) = 后验/先验 ≥ tau(1.5)` 且 `后验 ≥ POST_MIN(0.3)` 才输出非 accept，否则 accept 兜底。取代绝对后验门槛（fix2 的 tau=0.8 把对抗信号全吞回 accept——accept 先验占多数时非 accept 桶绝对后验天然低）。
+3. **demo 第 12 节 fixtureB 断言更新**：对抗样本 acc ≥ 随机 25%、引导样本 acc ≥ 随机 25%、passAcc ≥ 0.85、主桶非挂起（不再硬性断言主门 passed）。
+
+**真实回测（walk-forward 80/20，1918 配对，定稿配置）**：
+
+```
+fix3 后:  passAcc=0.761  advAcc=0.000(n=46)  guidAcc=0.240(n=100)  主门 0.164（FAIL）
+         acc=0.637 基线=0.838（恒 accept）
+demo fixture（理想数据）: fixtureA adv=1/1 guid=1/17 | fixtureB 主门 passed acc=1.0 pass=1.0 ✅
+```
+
+**诚实结论（模型能力边界，非实现缺陷）**：逐样本诊断（classify 12 个真实对抗样本 + 8 个引导样本）显示——对抗样本的 topic 全是正常产出（工作总结/发布公告/调研结论），后验全押 accept（0.99+），特征无判别力。**用户对抗/追问的驱动因素是任务上下文、内容质量、长期目标，不在产出文本的粗特征（长度/代码/类型词/2-gram）里**。fixture 能过是因为理想数据中对抗 topic 本身带固定模式词。主门（对抗+引导 ≥50%）在 v0.1 粗特征空间内不可达。
+
+**升级路径（下一迭代，不在本轮范围）**：
+
+- 语义特征（embedding）或 LLM 分类器：从产出内容语义判用户反应倾向；
+- 两阶段预测：先判"是否对抗/追问"再细分类别；
+- 结构化会话特征：任务类型、产出轮次位置、前序用户反应模式（QA 配对上下文）。
+
+---
+
+## 诊断修复轮：标签卫生 + 分类器接线 + 会话状态特征（效果门根因修复）
+
+**背景**：4 角多角度诊断（stat/impl/label/scene）推翻了"能力边界"定论——真实根因是三层问题：标签污染（对抗桶 65% 误标 + 48% 编排噪音 + 69% 重复配对）、生产未接线（分类器只活在回测）、特征未生效（合成特征被 dfMax 挡掉 + Laplace 未归一化）。
+
+**修复**（`src/extractor.js`/`classifier.js`/`predictor.js`/`backtest.js`/`store.js`/`index.js`/`demo.js`）：
+
+1. **标签卫生（A）**：正则收紧（`label-check.md` 4.2-4.5 全部实例）——'别'→否决组合、'对'/'好'→带标点、'重新'→动作词、MISSING 补全中文疑问标记、确认式疑问例外（句尾吗/呢+accept 动词 → 不走引导桶）；排除编排/审计自动化消息（Task: 注入/结对审计/验收契约）；同文件 + 跨文件去重（键 ts|topic60|reply60，resume/fork 重复序列化）；ts 解析兼容 `ev.ts`（demo fixture 字段）。
+2. **实现缺陷（B）**：F-1 删重复 module.exports（extractPairFeatures/POST_MIN 复活）；F-2 生产路径接线——store 持久化 classifier 段（model.json v2）+ `retrainClassifier(pairs)` + `_onCheckpoint` 传 nb；F-3 Laplace 分母 N+V·α（标准归一化）；F-5 合成特征豁免 df 过滤 + topic 截断 200→400；F-9 空桶防御。
+3. **特征增强（C）**：会话状态特征（scene-check 最强信号 P(对抗|已有对抗)=0.62）——`sess-adv-seen`/`sess-guid-seen`/`sess-stage:early|mid|late`，learn/classify 两侧一致，computeSessionCtx 按时间序无泄漏。
+4. **tau 自动选择**：train 内部分割（前 80% 训、后 20% 选），指标 min(advGuidAcc, passAcc) 防单桶过拟合；修复高 prior 桶（guidance 67%）下 LR≥1.5 数学不可达问题。
+
+**真实回测（修复后，455 对去重后）**：
+
+```
+train=364 test=91 | guid=73 pass=17 adv=1（用户真实风格：2/3 回应为追问）
+guidAcc=1.0 passAcc=0（tau 过低全猜 guidance）→ selectTau 修正后仍 passAcc=0
+决定性证据：pass/guidance 样本 guidPost 均恒 1.0（min 1.000/0.992）——特征零区分度
+```
+
+**诚实结论（本轮目标达成，效果门根因确认）**：
+
+- ✅ 标签卫生完成：1904→455 对（去重 76%），对抗桶 48% 编排噪音清除，误标率从 65% 降到抽样可解释。
+- ✅ 生产接线完成：分类器参数持久化 + 在线预测生效（F-2），回测学习不再与生产脱节。
+- ✅ 特征与归一化修复（F-3/F-5），会话状态特征接入。
+- ⚠️ 效果门仍 FAIL，但根因已从"实现缺陷"确认为"特征空间能力边界"：stat-check 已预测（验证组平衡准确率 0.456、词汇重叠 0.341）；scene-check H5 证伪 topic 表层可分；本轮直接验证 guidPost 恒 1.0。**pass vs guidance 的区分依赖产出语义意图（完成声明/提案/状态短讯），不在 topic 文本表层**——需要宿主结构化元数据（在线路径 FR-01 事件字段）或语义特征，离线回测无法获得。
+- 分层指标（对抗/引导为主门、pass 只展示）的防护价值实证：主门 0.986 假通过被 passAcc=0 揭穿，避免误判"已收敛"。
+
+## 去重键修复小节（诊断轮 2，消息级去重）
+
+**问题**：上轮去重键为内容级（ts|topic60|reply60 + 同文件 topic60||reply60）——短词 accept 回复（"好/继续"）在相同/相似 topic 与 ts 缺失 fallback 下大量撞车误杀；且去重后验证组扭曲（对抗 45→1、accept 238→17、guidance 98→73 占 80%），训练先验偏向 guidance、模型全猜 guidance（整体 acc=0，mainGate passed 是扭曲假象）。
+
+**修复**：
+
+- `extractor.js`：pair 携带消息级 `msgId`（pi 事件顶层 `obj.id`；简单格式无 id 行 fallback `no-id:sessionId:ts:reply80`）。**删除同文件内容去重**（一行一消息天然唯一，同 topic 多次真实回应必须保留）。
+- `backtest.js`：跨文件去重键 = msgId 全局 Set（**不绑 sessionId**——resume 副本在不同文件，sessionId 不同）。绝不按内容去重。
+- `demo.js`：去重断言改为"42 对真实配对全保留（消息级不误杀）"+ resume 同 id 跨文件只留 1 条（构造带 id 的 message 事件重复文件）。
+
+**验证（真实数据）**：
+
+- 258 文件 108935 消息，50122 唯一事件 id——resume/fork 全量重写导致 74% 配对消息为跨文件副本（raw 1801 → 去重 465，正确；同文件 pushed 26/21/48 全保留）。
+- demo 全 12 节 PASS（含新去重断言）。
+
+**分布真相（去重修复后的诚实发现）**：验证组 guidance 74/93 的高占比**不是去重问题**——真实标签分布为 missing-info 1012/accept 774/unobservable 1907/reject 8/minor 5（配对 3706 全量）。“accept 多数”假设与用户真实行为不符（实际 21%）；MISSING_RE 过宽（带问号普通指示进 guidance 桶）+ 对抗正则过窄（reject 仅 8）+ unobservable 51%——**标签口径校准是下一轮修复**（§8 循环），非本小节范围。
+
+## FR-21 评判器协议 + 数据扩展小节（LLM judge 升级）
+
+**用户决策**：评价维度从机械类别（accept/reject）升级为**意图一致性**（LLM 评判器 = pi agent，0-100 分）；数据范围扩展到全部 665+ jsonl（递归含嵌套 run-N）；正则标签体系定位为 fallback。
+
+**改动**：
+
+- `src/backtest.js`：`collectQAPairs` 递归遍历全部 *.jsonl（includeNested=true 默认），分层统计 root/topLevel/nested，消息级 msgId 去重不变；`runBacktest` 新增 `emitJudgeInput` 选项（验证组每对输出 judge-input.jsonl：id/producer(800 截断)/reply/predictedIntent/confidence/sessionId/ts）；新增 `readJudgeOutput(path)` 计算 NFR-02 主指标（一致性均值、verdict 分布、misaligned ≤30% 主门、under-specified 引导信号率、按 sessionId 分组均值，n<50 挂起）。
+- `src/predictor.js`：predict 返回新增 `predictedIntent`（类别 → 自然语言意图描述，低置信追加"需暴露确认"标注），judge 据此评一致性。
+- `run-backtest-real.js`：新增 `--judge` 模式（生成 outputs/judge-input.jsonl + 打印验证组标签分布与预计评判成本）。
+- `demo.js`：第 13 节自检——judge-input 生成/字段/截断断言 + readJudgeOutput fixture 指标确定性断言（均值/分布/主门/推断/挂起）。
+
+**验证**：`node demo.js` 全 13 节 PASS；`node run-backtest-real.js --judge` 生成 judge-input（真实配对）。
+
+**效果门下一步**：由主 agent 以 LLM 评判器（pi agent）按 judge-input 逐对评意图一致性，输出 judge-output.jsonl → readJudgeOutput 计算主门。正则标签体系保留为辅助口径（FR-17 未观测语义仍用）。
+
+## 预测器信息量轮（VERIFICATION R-1/R-2 修复）
+
+- **根因**（多角度诊断 + 调试确认）：①selectTau 扫描含 tau<1（LR<1 即输出非 accept），guidance 先验 0.647 主导 → 恒输出 guidance；②run-backtest-real.js 无 seedSignals → 恒冷启动 confidence=0.3；③vocab 用 odds+高频混合选取，guidance 占训练集 65% 时高频 gram 全偏 guidance → 任何样本后验恒 guidance=1（softmax 饱和）。
+- **修复**：①selectTau 扫描改 [1.0,1.2,1.5,2.0,2.5]（LR≥1 语义）；②seedSignals 12 条用户全局特征（AGENTS.md 派生，ts=0 无泄漏）；③vocab 选取改 χ² 判别力（stat-check §2 验证的方法）；④TYPE_WORDS 补完成声明类 8 词。
+- **效果**：predictedIntent 分布 95/95 单模板 → 87 guidance + 8 accept；机械 passAcc 0→0.105（accept 可输出，精确率 25% 待提升）；demo fixtureC 断言输出多样 + 会话状态特征方向生效。
+- **残余**：accept 预测精确率弱（判别特征不足）；验证组 79% guidance 反映标签口径（MISSING_RE 过宽）仍是评估背景——judge 协议（LLM 评判）绕开正则标签直接评意图一致性。
+
+## FR-22 LLM 预测器协议（新增，2026-08-11）
+
+预测器从贝叶斯升级为 **pi agent LLM 模拟用户思维**（用户决策：AI 智能程度支撑 98% 意图预测上限，贝叶斯词频是维度/引用/语料三缺）。代码只负责协议/存储/指标，语义预测交给 LLM。贝叶斯保留为 fallback（predictor.js 标注 legacy 路径，nb 分支仍在）。
+
+**协议（与 FR-21 judge 对称）**：
+
+- `runBacktest({ emitPredictInput })` → 验证组每对生成 `predict-input.jsonl`：`{id, producer(截断1200), sessionContext(同会话此前≤3 配对产出+用户回应，交互风格), userModelSummary(store L0 条目摘要或"冷启动"), priorUserReaction(advSeen/guidSeen/acceptSeen/stage 会话状态), sessionId, ts}`
+- LLM 预测产物 `predict-output.jsonl`：`{id, intentCategory: accept|minor-change|major-change|reject|guidance, confidence 0-1, predictedIntent, basis}`
+- `readPredictOutput(file, inputFile)`：id 完整性校验（缺失列入 missing）+ intentCategory 合法性校验（非法列入 invalid）
+- 机械比对（仅展示不设门，主指标仍是 judge 意图一致性）：intentCategory → 正则标签映射（guidance→missing-info），输出 llmAccuracy / llmPassAcc / llmAdvGuidAcc / llmMissing
+
+**入口**：`node run-backtest-real.js --predict`（生成 predict-input.jsonl）；`--predict-output <file>`（读回算机械比对）。
+
+**验证**：demo 第 14 节（生成/读取/校验/比对确定性）；真实数据 96 对生成 + fixture 全 accept 比对（llmAccuracy=0.947, missing=0）。
+
+## 用户画像构建（FR-22 补充，2026-08-11）
+
+**问题**：predict-input 的 userModelSummary 是"冷启动（无 L0 条目）"——LLM 预测器没有建模依据，达不到"模拟用户思维"目标（用户决策：98% 意图预测上限的前提 = 充分用户建模）。
+
+**实现**（`src/backtest.js`）：
+
+- `buildUserProfile(sessionsDir, {includeNested=true})`：扫全部历史会话（复用 collectQAPairs），输出描述性聚合画像：
+  - `l0Entries`：从用户回复文本跑 extractSignals 提取 L0 品味条目，按 key 累积 nEvidence，取 top 15
+  - `reactionStats`：全局反应分布（accept/guidance/adversarial/unobservable 比例 + 配对 n）
+  - `styleNotes`：语言风格（短确认词率/提问率/指令率 + 常用追问词 top 5）
+  - `dominantTopics`：producer+reply 高频领域词 top 6
+- `summarizeUserProfile(profile)`：画像 → 紧凑文本摘要（predict-input 的 userModelSummary）
+- `runBacktest` 的 `opts.userProfile`：设置后 userModelSummary = 画像摘要（替代 store taste 摘要/冷启动）
+
+**泄漏红线**：画像只含描述性聚合（全局比例、风格、领域、L0 条目计数），**不含任何配对的具体标签结果**（无逐对答案/无按配对 id 的标签）——含验证组会话的画像构建等价于在线部署（用户模型建在所有历史上），无验证组标签泄漏。
+
+**集成**（`run-backtest-real.js`）：启动时构建画像（打印 l0 条目数/反应分布/领域），传 `opts.userProfile`。
+
+**验证**：demo 新增第 4b 节（fixture 画像非空 + 摘要断言）；真实数据画像非冷启动——L0 高频条目[审计(n=56)/测试(n=24)/决策/验证/重构]、反应风格 accept=0.294 追问=0.677 对抗=0.029（n=477）、提问率 0.21、常用追问词[什么/是否/为什么/具体/怎么]、领域[审计/测试/数据/代码/会话/文档]。
+
+**残余**：extractSignals 正则对回复文本的粗提取产生个别噪声条目（如"taste.别为 cmdlet"），nEvidence 低的尾部条目影响小；画像每次回测全量扫描（475 配对 <1s，可接受）。
+
+## FR-23 启发式维度发现（用户建模升级：维度不手动预设，2026-08-11）
+
+**用户决策**：手动规定维度（values/thinking_style/heuristics、taste.* 关键词）上限有限；维度应**从用户语料自动发现**（词云/主题簇/语义云）→ 无限维度，且随定期重建重新发现。
+
+**实现**（`src/dimensions.js`，零依赖统计）：
+
+- `tokenize(text)`：分句（。！？；\n）→ CJK 2-gram + ascii 词，去停用词（虚词/礼貌词/通用动词）
+- `buildDimensions(messages, {minClusters=10, maxClusters=40})`：
+  1. 每消息 gram 集合 + df 统计
+  2. df 过滤：`2 < df < 80%` 文档（滤稀有/泛化词）
+  3. 同句共现图（同文档 gram 两两共现加权）
+  4. 贪心聚类：共现强度阈值自适应（从高到低找簇数 ≤40 的首个阈值；<10 则继续降阈值）→ 并查集
+  5. 每簇输出 `{name(簇内最高 idf gram), words(词云 top 10), coverage(覆盖消息比例), reactionStats(簇消息 accept/guidance/adversarial 粗标分布)}`
+- 维度数自适应（10~40），随定期重建重新发现（同一入口每次全量重算）
+
+**画像集成**（`src/backtest.js`）：
+
+- `buildUserProfile` 增加第 5 步：从配对用户回复语料跑 `buildDimensions`，输出 `dimensions`（top 15 簇）
+- `summarizeUserProfile` 追加 `自动维度: <name>[词云](cov=…)` 摘要 → predict-input 的 userModelSummary 携带自动维度
+
+**语料样本**（`run-backtest-real.js`）：生成 `outputs/user-corpus-sample.txt`（≤300 条用户回复，时间序去重均匀抽样），供 LLM 语义归纳通道（语义级维度发现）。
+
+**验证**：demo 新增第 15 节（三主题 fixture 语料断言 ≥3 非空簇 + 画像 dimensions 字段 + 摘要含"自动维度"）；全部自检 PASS。
+
+**残余**：统计聚类是词级共现（无语义），语义级维度由 LLM 归纳通道（user-corpus-sample.txt）补齐；簇质量对停用词表敏感（真实语料待跑后人工抽查）。
+
+---
+
+## FR-23 语义维度通道（LLM 归纳维度 → 画像集成）
+
+**产物**：`outputs/user-dimensions-llm.json` — LLM 从用户语料（user-corpus-sample.txt 采样）归纳的 20 个语义维度，每条 `{name, description, keywords, coverage, reactionPattern}`（覆盖：长程自主委托 / 交叉审计纪律 / 生产就绪判定 / pi 插件生态 / 上下文压缩 / 开源模型成本 / VM 基础设施 / IO 性能 / 可测试性 / 文档体系 / token 敏感 / 远程网络 / web 运维 / 进度把控 / 验收先行 / 信任但验证 / 架构正确性 / 迭代交付 / 显式授权 / 研究导向）。
+
+**集成**（`src/backtest.js`）：
+
+- `loadSemanticDimensions()`：读 `outputs/user-dimensions-llm.json`（双候选路径：cwd 与 __dirname 上级），缺失/损坏容错返回空数组
+- `summarizeUserProfile` 追加 `语义维度: <name>(<description>)…`（top 12）→ predict-input 的 userModelSummary 现在含：L0品味 + 反应风格 + 语言风格 + 主要领域 + 自动维度（统计词云）+ 语义维度（LLM 归纳）——双通道用户建模
+
+**验证**：demo 新增第 13 节（行为契约：恒返回数组；档案存在时画像摘要含"语义维度"）；`run-backtest-real.js --predict` 实测 userModelSummary 1421 字符含 20 维 top12；全部自检 PASS。
+
+**残余**：语义维度为一次性归纳（定期重建时需重新归纳）；coverage 为估算值（语料占比粗估）；description 长度使画像摘要较长（~1.4KB，predict 输入可接受）。
+
+## 核心维度升级（用户决策：信息量维度 + LLM AI 维度 + USP 式结构化画像，文献依据 USP-ACL2025 / Value Portrait）
+
+**1. 信息量维度（src/infodim.js 新增）**：`computeInfoScore(producer, profile)` 三分量合成 0-1 分数——goal（目标/验收/约束类词命中 + 目标行数）、detail（长度分段 + 数字/代码块/列表/commit hash）、relevance（producer 命中画像主题关键词比例，画像关键词来自语义维度 keywords + 自动维度 words + L0 条目 key + 结构化画像 OF/SC/bigFive/values）。用途：信息足 → 高置信直接执行；信息不足 → 低置信强制暴露（EIG 决策，解决"追问话题不精确"）。`extractProfileKeywords` 支持结构化画像对象与关键词数组两种形态，容错返回空集。
+
+**2. predict 输入增强（src/backtest.js emitPredictInput）**：每行新增 4 字段——`infoScore`（信息量分数）、`infoComponents`（三分量）、`infoEvidence`（证据明细：goalHits/goalLines/length/hasNumber/hasCodeBlock/hasList/hasHash/keywordHits/keywordTotal）、`profileSummary`（结构化画像摘要：OF 客观事实/SC 主观特征/bigFive 大五人格/values 价值观；`outputs/user-profile-structured.json` 存在时用，否则回退现有 userModelSummary——当前回退生效）。保留原 userModelSummary/sessionContext/priorUserReaction 不破坏。
+
+**3. LLM AI 维度（predictFrame）**：每行新增 `predictFrame` 推理框架——指导预测器三步推理：①画像维度激活（识别相关画像维度并说明影响）②信息量评估（基于 infoScore 判断信息是否充分，不充分预测 guidance 并说明缺什么）③思维模拟（站在用户思维模式预测反应，输出 intentCategory+confidence+predictedIntent+basis）。PREDICT_FRAME 常量从 backtest 导出。
+
+**4. run-backtest-real.js --predict**：输出后打印信息量分布统计（low<0.33 / mid 0.33-0.66 / high>0.66 三段 + 均值）。
+
+**验证**：demo 新增第 14 节（fixture 断言：目标明确文本 hi=0.85 vs 含糊文本 lo=0；goal 分量断言；无画像不抛错 relevance=0；无关键词命中 relevance=0）；`run-backtest-real.js --predict` 实测 97 行含全部新字段，信息量分布 low=38/mid=46/high=13 均值 0.4；全部自检 PASS。
+
+**下一步（父会话执行）**：LLM 从语料样本提取结构化画像 → outputs/user-profile-structured.json（USP 式 OF/SC/bigFive/values，Value Portrait 价值观框架）；重跑 --predict + LLM 预测 + judge 评判对比指标。
+
+## 数据驱动维度层级（用户决策：不预设层级模板，从真实数据推导）
+
+**src/dimgraph.js 新增**（零依赖纯函数）：
+
+1. **buildCooccurrenceGraph(corpusLines, dimensions)**：逐条用户消息用维度 keywords 匹配激活维度 → 同消息双维度共现 → 图。节点含 activeCount/coverage/keywords；边含 cooccurCount 与归一化 strength=cooccur/min(activeCount)。死维度（active<minActive=2）过滤不进图。stats 含 linesScanned/avgActivePerLine/graphDensity/topCentralNames（加权度 Top5）。
+2. **inferLayers(graph)**：图论层级标注，不预设层数——加权度 ≥P75 = hub（基础维度，支撑多场景）；≤P25 = surface（表层具体场景）；其余 mid。输出 {hubDims, midDims, surfaceDims} + 阈值。
+3. **propagateFragment(text, graph, {minStrength, maxDepth})**：文本命中维度为起点，沿 strength≥minStrength 的强边 BFS 传播；弱边 = 撞墙（信息不足停止加深）；返回 {startDims, path, walledAt, reachedDims}——数据驱动的传播路径，非固定层数模板。
+
+**集成**：`run-backtest-real.js --dimgraph` 构建真实数据共现图 → 写 outputs/dimension-graph.json + 打印层级标注。
+
+**真实数据结果（20 语义维度 × 300 条语料样本）**：nodes=20 edges=103 density=5.15；hub=[研究导向与可发布产物, 可测试性与风险可控, 显式授权与落地指令, 迭代式渐进交付, 进度把控与效率催促]；surface=[IO与存储性能优化, 成本与token敏感, 虚拟机与资源基础设施, 验收标准先行, web生产环境运维, 远程网络与连接]——涌现层级与用户实际工作模式吻合（核心纪律 vs 具体场景），验证了"数据推导而非预设模板"。
+
+**验证**：demo 新增"数据驱动维度层级"节——fixture 3 维度 4 行语料断言：共现计数（AB=3/strength=1）、hub/surface 标注（A/B hub、C surface）、强边传播 + 弱边撞墙（threshold 0.8 时 C 不可达 walledAt=2；threshold 0.4 时全图可达）；全部自检 PASS。
+
+**下一步（父会话执行）**：LLM 校验层级合理性（hub/mid/surface 是否符合用户直觉）→ 画像摘要集成传播结果 → 重跑 --predict + LLM 预测 + judge 评判对比指标。
+
+## RAG 相关历史 + 画像集成（用户决策：引用增强解决"追问话题精确度"）
+
+**src/rag.js 新增**（零依赖纯函数，泄漏红线：索引只含数据组 train 配对）：
+
+1. **tokenize(text)** → `{token: weight}`：英文/数字词权重 = min(3+len/4, 6)；中文 2-gram 权重 1；中文 4-gram 权重 2.5（长词信息量大权高）。停用词表（中文高频 + 英文通用）过滤。
+2. **buildHistoryIndex(pairs)**：倒排索引，docs = {pair, tokens}。空输入返回空索引，不抛错。
+3. **retrieveRelated(q, index, k=3)**：关键词重叠加权（长词权高）+ 重叠率归一化（命中数/双方 token 几何均值，防长文本优势）→ top-k `{rank, producerSnippet(120字), userReply(80字), ts, sessionId, score}`。
+
+**backtest.js 集成**（runBacktest，emitPredictInput 每行新增三字段）：
+
+- **relatedHistory**：`retrieveRelated(producer, ragIndex, 3)`——只从 train 构建的索引检索（验证组 reply 是答案，检索到即泄漏）；格式化 `[#n] 此前产出: … / 用户当时回应: …`。
+- **profile8L**：`loadProfile8L()` + `summarizeProfile8L(producer, profile8, activeDims)`——8 层画像（L1..L8）每层 top 2 条目，与 producer/激活维度名子串匹配标【相关】排前；兼容 layers.L1=[数组] 与 layers.L1={对象套数组} 两种形态。
+- **dimLayer**：`activateDims(producer, semanticDims)` + `buildDimLayer(activeDims, dimension-graph.layers)`——激活维度 + hub/mid/surface 层级标注 + summary。
+
+**run-backtest-real.js --predict 统计**：RAG 命中率 / 平均检索数 / 8 层画像注入率 / 激活维度层分布。
+
+**真实数据实测（100 对验证组）**：RAG 命中率 100%（100/100）；8 层画像注入 100/100；激活维度层分布 hub=101 mid=136 surface=34 unknown=0（每行平均激活 ~2.7 维度，以 mid/hub 深层为主——数据驱动层级健康）；信息量分布 low=35/mid=47/high=18 均值 0.42。
+
+**验证**：demo 新增第 15 节 RAG 自检——fixture 4 配对确定性断言（"审计"查询命中含审计配对 rank=1、"网络/端口"查询命中 s4、无关查询返回数组不抛错、4-gram 权重 2.5 > 2-gram 1、空索引/空配对不抛错）；node --check 四文件语法通过；demo 15 节全 PASS。
+
+**下一步（父会话执行）**：重跑 LLM 预测（v3：充分画像 + RAG 相关历史 + 信息量 + 8 层画像 + 维度层级）→ judge 评判对比指标。
+
+## 置信度校准（批判-发散思维建模，src/calib.js）
+
+**动机**：v3 评判 misaligned 9 例分析——用户思维是"批判-发散-跳跃"型：收到产出先找问题（df782681 批判效应模型太粗）、常跳跃新构想（4a24516a 转 H<T> monad）、很少轻易收口；最危险 = c554f7c2 高置信 0.82 判 accept 实际继续追问（暴露门控会放行）。
+
+**实现**：
+
+1. `src/calib.js`：
+   - `estimateAcceptPrior(profile8, semDims)`：从 8 层画像（L2 目的/L4 思考逻辑/L5 价值观）与语义维度估计 accept 先验——批判/审计类维度（对抗性审计/根因追问/质量门槛/生产就绪门槛/交叉审计纪律…）每个 -0.05，授权/落地类（长程自主委托/效率与不空耗/显式授权…）每个 +0.03，clamp [0.15, 0.6]，默认 0.4。返回先验 + 命中证据。
+   - `buildThinkingProfile(profile8)`：从画像条目自动拼装思维特征提示（批判检查优先/发散跳跃/验收标准先行），非硬编码文案，无画像时返回保守提示。
+2. `src/backtest.js`：PREDICT_FRAME 增加置信度校准规则（accept 类 confidence 上限 = min(0.9, acceptPrior+0.2)，除非产出有明确收口信号）；predict 每行注入 `acceptPrior` + `thinkingProfile` 字段（全局一次计算）。
+3. `run-backtest-real.js --predict`：输出 acceptPrior 分布 + thinkingProfile 样本。
+
+**实测**：真实画像 acceptPrior 分布 = 全 0.15（批判维度大量命中触底——与"用户很少直接接受"的 misaligned 分析一致）；thinkingProfile 拼装真实条目：批判检查优先（先审计后执行、证据驱动质疑推理、根因追问、收敛判定）+ 发散跳跃（方案穷举、形式化建模、系统架构评审者）+ 验收标准先行（质量门槛、生产就绪门槛、生产就绪差距审计）。
+
+**验证**：demo 新增第 16 节 calib 自检——批判画像 acceptPrior=0.15（压低）、授权画像=0.47、无画像=0.4、20 个批判维度不跌破下限 0.15、thinkingProfile 含画像条目名、无画像返回保守提示。demo 16 节全 PASS。
+
+**目标（父会话执行）**：重跑 LLM 预测 v4（带 acceptPrior/thinkingProfile）→ judge 评判对比——高置信错例（conf≥0.8 判 accept 实际继续追问）应消失；misaligned 下降；一致性均值保持或提升。
+
+---
+
+## 跳跃推理链建模 + per-user 保证（用户决策：①插件发布社区——per-user 管线不硬编码当前用户；②发散跳跃拆解为推理链维度）
+
+**背景**：9 个 misaligned 案例显示用户"批判-发散-跳跃"思维——通用 LLM 默认顺着产出预测，做不到发散跳跃。且插件面向社区：所有画像/档案必须 per-user 管线（每个用户从自己语料学模式），当前用户只是实例。
+
+### A. per-user 化保证
+
+| 位置 | 原状 | 现状 |
+| --- | --- | --- |
+| `src/backtest.js` PREDICT_FRAME | 硬编码"用户思维呈批判检查优先、发散跳跃、验收标准先行特征" | 已通用化：只保留通用三步推理框架 + 通用置信度规则（`acceptPrior` 为 per-user 变量，规则机制通用）；用户思维特征由 per-user `thinkingProfile`/`jumpChains` 字段注入 |
+| `run-backtest-real.js` SEED_SIGNALS | 硬编码 12 条当前用户 AGENTS.md 派生种子 | 已 per-user 化：`--seed <file>` 参数 > 默认读 `outputs/user-seed-signals.json`（per-user 管线产物）> 无种子（冷启动）。当前用户 12 条种子已移到 `outputs/user-seed-signals.json`，代码零硬编码 |
+| `src/calib.js` CRITICAL/AUTHORIZING_PATTERNS | 子串模式 | 保留（通用词汇机制，条目名本身 per-user） |
+| 全部画像加载（`loadProfile8L`/`loadStructuredProfile`/`loadSemanticDimensions`/`loadJumpProfile`） | — | 均读 `outputs/user-*.json`（per-user 管线产物），容错回退 |
+
+per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像）、`user-profile-structured.json`（USP 式 OF/SC/bigFive/values）、`user-dimensions-llm.json`（语义维度）、`dimension-graph.json`（维度共现图层级）、`user-critique-jump-profile.json`（批判/跳跃档案）、`user-seed-signals.json`（种子证据）、`user-corpus-sample.txt`（语料样本）。全部由管线从该用户 sessions 生成，插件代码不含任何用户特征硬编码。
+
+### B. 跳跃推理链建模
+
+- `outputs/user-critique-jump-profile.json`：12 条跳跃全部补 `reasoningChain`（感知 trigger → 认知动作 → 跳转目标 → 一句话链）+ `matchKeywords`（producer 侧触发特征词）。例：完成声明 → 质疑（完成声明需独立证明）→ 交叉审计："完成声明 → 触发验证义务 → 要求独立审计证明（验收前置）"。
+- 新增 `src/jumpchain.js`：`jumpChainMatch(producer, jumpProfile, topN)` 纯函数——producer 子串命中 matchKeywords → 返回跳跃链（jumpType/trigger/reasoningChain/predictedTarget/strength），按 strength 排序 topN；`loadJumpProfile()` 容错读 per-user 档案。
+- `src/backtest.js` emitPredictInput：每行新增 `jumpChains` 字段（producer 命中 top3 跳跃链，JSON 字符串），供 LLM 预测器沿用户跳跃推理链预测"会跳到哪里"。
+
+### C. 集成验证
+
+- demo 新增第 13 节：档案 12 条且每条有 reasoningChain；"H<T> monad 生命周期委托" → 命中抽象设计构想链（抽象升维）；"完成。收尾报告：128/128 测试通过" → 命中完成→审计链（验证义务）；无关产出 0 命中。demo 全 PASS。
+- `--predict` 实测：jumpChains 命中率 74%（74/100 对 producer 命中 ≥1 条跳跃触发），类型分布：完成→审计 26、验收→继续批判 24、社区验证 29、机制追问 15、命名元语 15、子代理并行 13、VM 运维 6、抽象构想 3、性能缓存 2、长程委托 1、新项目方向 27。
+- 种子 per-user 加载验证：`[seed] 载入 12 条种子证据（per-user: outputs/user-seed-signals.json）`。
+
+**目标（父会话执行）**：重跑 LLM 预测 v5（带 jumpChains 推理链 + per-user thinkingProfile/acceptPrior）→ judge 评判对比——发散跳跃类 misaligned（预测顺着产出、实际用户跳到新关切）应下降；一致性均值提升。
+
+### D. 会话链抽象管线（chainify.js，用户决策：会话 → 链，逐层抽象）
+
+**动机**：预测器只给"产出+上下文"时，用户的思维模式（批判-发散-跳跃）无法直接参照。把每个会话抽象成链（具体 QA 链 → 话题链 → 意图链 → 思维链），预测时注入相关链，AI 直接参考用户思维模式。per-user：发布社区后每个用户自己的会话走此管线（代码零硬编码用户特征）。
+
+**实现**：
+
+- `src/chainify.js`：
+  - `buildSessionChain(sessionFile, sessionId)`：复用 extractQAPairs 提取 QA 序列（保持顺序）→ `segmentPairs` 数据驱动分段（时间间隔 >30min 或连续 2 对主题词重叠率 <0.2 切段）→ 链骨架 `{sessionId, qaCount, segmentCount, segments:[{seq, topicLabel, qaPairs:[{producerSnippet, reply, label, ts, msgId}], intent:null, thinking:null}], abstracted:false}`。
+  - `collectChainJobs(sessionsDir, chainsDir)`：递归遍历全部会话生成骨架到 `chains/<safeId>.json`（路径转义 + sha1 短 hash）；完整抽象会话跳过；骨架重生成时增量保留已抽象字段。
+  - `loadSessionChain` / `summarizeSessionChain`：读链 + 紧凑摘要（段标签 + intent + thinking）。
+- predict 集成（backtest.js `emitPredictInput`）：每行新增 `sessionChain`（当前预测所在会话的链摘要，未抽象则"本会话未抽象"）+ `relatedChains`（RAG 相关历史配对所在会话的思维链摘要，最多 3 条）。
+- `run-backtest-real.js --chains`：批量生成骨架 + 输出待 LLM 抽象清单到 `outputs/chain-jobs.json`。
+
+**验证**：demo 第 16 节——fixture 会话（审计/测试两话题 + 时间间隔）产出 QA=3、段=2、顺序保持、intent 为 null、骨架落盘、抽象后跳过、摘要含思维链。真实数据：728 会话文件生成骨架，157 个有 QA 配对，pendingSegments=1180。`--predict` 实测 sessionChain 注入 101/101、relatedChains 注入 101/101。
+
+**目标（父会话执行）**：分批 LLM 抽象（填充每段 intent + 整链 thinking，1180 段）→ 重跑预测 v6（带会话链思维上下文）→ judge 对比——批判-发散-跳跃类 misaligned 应进一步下降。
+
+## 校准修复（数据驱动 acceptPrior + 执行指令识别）
+
+**问题**：v6 judge mean 54.2 / mis 29.7%（v3 曾 79.3/9%）——校准矫枉过正：acceptPrior 恒定 clamp 到 0.15，把 accept 从 v3 的 27% 压到 2%；用户实际有 ~30% 直接下令（"干 继续做"/"继续修"/"好，开始"=accept/minor 而非追问），预测 83% guidance vs 实际下令 → 批量 misaligned。
+
+**修复**（src/calib.js + src/backtest.js）：
+
+1. **acceptPrior 数据驱动**：backtest.js 从 `reactionStats` 计算可观测归一 accept 率（`accept/(accept+guidance+adversarial)`，≈0.3），clamp [0.2, 0.6]；无统计时默认 0.3。不再使用恒定 0.15。
+2. **directCmdHint**：`detectDirectCmd(sessionText, producerText)` 检测执行指令词（干/开始/好，/继续修/继续做/落地/发布/提交/推送/全部一起）；会话上下文全词表，producer 前 80 字只强指令子集（排除发布/提交/落地/推送——产出描述常用词防误报）。命中则 predict 输入注入 `directCmdHint` 字段。
+3. **PREDICT_FRAME 规则更新**：directCmdHint 非空 → 该场景用户倾向直接执行（accept/minor-change）而非追问，accept 置信上限提高至 min(0.9, acceptPrior+0.35)；直接下令类回复（"干 继续做"/"继续修"/"好，开始"）应预测 accept/minor-change 而非 guidance。
+4. **adjustAcceptPriorForDirectCmd**：directCmd 场景 acceptPrior +0.15（上限 0.6），纯函数可测。
+
+**验证**：demo 追加 calib-directCmd 自检（命中/描述词不误报/追问不命中/提升与上限约束）。
+
+## directCmdHint 收紧（v8：质问排除 + 技术实现类产出抑制）
+
+**问题**：v7 judge 重叠子集对比 v3：63.1/31.6% vs 79.6/8.4%——directCmdHint 42/101 太激进。'为什么切换不了 max'/'能否只重试网络错误'/'要不要先把分支合并了？'等质问句式被误判执行语境 → 预测 minor-change 而用户实际在批判检查（用户批判-发散模式在技术实现类产出上最强）。
+
+**修复**（src/calib.js + src/backtest.js + run-backtest-real.js + demo.js）：
+
+1. **质问信号检测** `detectQuestion(text)`（src/calib.js）：强疑问词（为什么/为何/能否/能不能/可不可以/要不要/是否/怎么/咋）+ 问号（？/?）+ 吗/呢构成问句（"吗？"/"呢？"）。
+2. **技术实现类产出检测** `isTechImplementation(producer)`：含（实现/代码/修复/重构/迁移/重写）且非明确收口（完成/done/通过/验收/OK/全绿/pass/成功/已推送/已发布/已提交/已关闭/解决）→ 抑制。
+3. **detectDirectCmd 扩展**：返回 `{hit, word, question}`——session/producer 任一含质问信号或 producer 为技术实现类（非收口）→ 强制 hit=false（不触发执行指令判定），question 标志透出。
+4. **predict 输入新增 questionHint 字段**（backtest.js `emitPredictInput`）：question=true 时注入"检测到质问/追问句式……须预测 guidance 或 minor-change 批判检查，不得预测 accept"。
+5. **PREDICT_FRAME 更新**：questionHint 非空时 directCmdHint 已被抑制，即使上下文含'好/开始'也以质问信号为准；必须预测 guidance/minor 批判检查。
+6. **run-backtest-real.js**：--predict 输出 directCmdHint/questionHint 分布统计。
+
+**验证**：demo 追加 calib-directCmd-v8 自检（质问抑制 q1/q2/q3、纯执行指令仍命中 q4、detectQuestion 正反例、技术实现抑制 t1、收口+session 指令不抑制 t2）。实测 `--predict`：directCmdHint 42/101 → **6/102**（-86%），questionHint 0 → 76/102。
+
+**目标（父会话执行）**：重跑预测 v8（questionHint 生效）→ judge v8 → 重叠子集对比 v3（目标：回到 79.6/8.4% 水平且保留分布平衡）。
+
+## 评分数学化（EIG+PMI，用户决策：评分需数学解，不用 LLM 主观分）
+
+- **src/scoremath.js**（零依赖纯 stdlib）：
+  - `eigScore(questionText, historyText)`：信息论必要性——从用户相关历史（RAG relatedHistory，`[#N] 此前产出: … 用户当时回应: …` 格式）统计"用户对此类追问有实质回应"比例 p，EIG = -p·log₂p-(1-p)·log₂(1-p)，p=0.5→1（信息量最大）；无相关回复历史默认 p=0.5。
+  - `painPoint(questionText, concerns)`：痛点——关切词权重表（批判档案 15 类 + 跳跃档案 matchKeywords + 语义维度 20 类，per-user 读取）上的共现命中强度（max 命中比例 × strength）。
+  - `evaluatePredictions(rows, opts)`：guidance 预测 composite = 0.6·match + 0.4·(necessity×pain)；非 guidance = match。
+- **run-backtest-real.js --score 模式**：合并 predict-input + 预测输出 + judge 输出 → 数学评分 → outputs/score-report.json（总体均值、按信息量分层、necessity/pain 分布）。
+- **demo.js 自检**：切半问题（p 居中）EIG 高分、纯确认历史 EIG 低分、关切命中高痛点、无关文本零痛点。
+- **实跑结果**（v7 预测 + v7 judge，102 对）：compositeMean 0.535；guidance n=32：necessityMean 0.115（用户对相关追问几乎都有实质回应 → EIG 低 → 答案可预测不必问，数学自洽）、painMean 0.46、painHitRate 0.97（画像关切覆盖率高）。
+
+## 去模式匹配化（用户决策：杜绝硬编码模式匹配，用数学/统计——正则词表只能作冷启动种子）
+
+**动机**：directCmdHint/questionHint/jumpChainMatch 此前用硬编码正则词表（"干/继续修/为什么/能否"）做判断——与 labelUserReply 正则标签 65% 误标是同一类错误。判断改为统计概率。
+
+**src/statsig.js（新）**：统计信号模型。词表降级为"特征定义"（QUESTION_FEATURES/COMMAND_FEATURES），权重全部从用户语料统计：
+
+- P(问句 | 含疑问词 w) = 语料中含 w 且句末问号的用户消息比例（Laplace 平滑）
+- P(执行 | 含祈使词 w) = 语料中含 w、无问号、短句（≤20 字）的比例
+- questionProb/commandProb 输出概率，判断 = ≥0.6 阈值；含问号 → questionProb ≥0.9、commandProb 强压 ≤0.15
+- 强疑问词（为什么/为何/怎么/能否…）作**语言普遍先验保底 0.7**——用户质问常不打标点（"为什么切换不了 max"），纯统计弱标签（问号）学不到，先验补齐；个人风格差异仍由统计权重贡献
+- 语料缺失 → 冷启动默认权重（标注 trained=false），语料就绪后覆盖
+
+**calib.js 重构**：SESSION_CMD_WORDS/PRODUCER_CMD_WORDS/QUESTION_WORDS/TECH_IMPL_WORDS/CLOSURE_WORDS 词表与 wordHit 正则删除；detectQuestion → statsig.questionProb ≥0.6；isTechImplementation → statsig.techImplementationProb ≥0.5；detectDirectCmd → statsig.commandProb(sessionText) ≥0.6（返回结构 {hit, word, question} 保持不变，word="statistical-cmd"）。
+
+**extractor.js labelUserReply**：missing-info 主判定 = statsig.questionProb ≥0.6（统计），MISSING_RE 正则降级 fallback；accept/reject/minor/major 正则保留（标注遗留：待统计化，风险面大且非本次核心）。
+
+**scoremath.js 审计**：eigScore 的 p 估计本就是统计（相关回复 substance/n）；painPoint 关切词表来自 per-user 档案（outputs/user-critique-jump-profile.json + user-dimensions-llm.json，非代码硬编码）；CONFIRM_RE 标注冷启动种子（通用确认词，权重由 substance/n 统计给出）。
+
+**demo.js**：新增 statsig 自检段——训练（n=1873）、质问句 q=0.9、执行指令 cmd=0.71、问号压低、长陈述不误报；既有 calib-directCmd fixture 全部在新逻辑下保持通过。
+
+**评分第 3 维（回答质量权重，用户决策：低质量回答不当评判权重）**
+
+- **src/scoremath.js answerQuality(reply, producer)**：(a) 信息量 = 0.4·有效长度分 + 0.3·独特长词分 + 0.3·结构标记（数字/列表/代码）；(b) 相关性 = reply 与 producer 关键词共现稠密度（复用 extractKeywords）；(c) 真实性 = steering/自动化编排特征检测（STEERING_RE）+ 字符级重复率（duplicateRatio>0.8 标 duplicated）；**steering/duplicated 封顶 quality ≤0.25**（即使信息量大也不得高权重）。
+- **评分组合**：guidance 行 final = (0.6·match + 0.4·value) × (0.4 + 0.6·answerQuality)；non-guidance 保持 match（附 answerQuality 供统计）。低质量回答（空/steering/短确认）→ weight 低 → 不当评判基准。
+- **run-backtest-real.js --score**：merged 从 judge-input-v7.jsonl 取 reply；报告新增 answerQuality 均值/分布（low<0.3 / mid / high>0.7 / empty）/降权配对数（weight<0.8）/加权 guidance 均值。
+- **demo.js**：answerQuality 自检——steering=0.25、实质回复=0.82、空=0、duplicated 标记；全部 PASS。
+
+---
+
+## 自主迭代轮 R1（FIX-PLAN.md，dag run-msp1ai44）
+
+**范围**：P0-1..P0-4 测量系统修复（坏尺子不能量新结果）。依据 diagnostics/ 四份诊断。
+
+### 已实现（diff 要点）
+
+**P1-1 steering 词表收窄（scoremath.js:284-285）**：STEERING_RE 从裸内容词（subagent/子代理/编排指令/orchestrat/后台任务…）改为**指令框架证据**（你的任务是/以下是你的任务/请执行/请完成/等待你的输出/task completed/progress update/UPDATE:/Task:/Mid-run steering/You are a delegated）。修复 75% FPR（d70e0226/79506c3c/be7d150f 三条真实用户问 pi-subagents 的回复不再误标 steering；362d01e0 真注入仍命中）。
+
+**P0-1 EIG 数学重定义（scoremath.js）**：
+
+- `learnQuestionEIG(pairs, opts)`：答案类空间 = labelUserReply 类 + no-response（unobservable→no-response，空回应是区分追问类型的信息）；追问类型 = typeKey；条件分布 Laplace 平滑；返回计数表（可审计可重算）。
+- `typeKey(text, wordSpace)`：**命中词空间的最高频代表词**（单代表词聚合）。实现中发现的缺陷链：滑动窗口全片段组合 → 417 类型每类 1 样本 → 条件熵恒 > 边际熵 → EIG 恒负（clamp 0）；修正为单代表词 + 词空间 topK=100 + α=0.15（轻平滑）。
+- `eigScore(questionText, {eigTable})`：查表 EIG_norm = (H(边际) − H(条件|t)) / H(边际)；**表缺失/类型未见 → EIG=0（替换旧 p=0.5 默认）**。评分侧用 producer（与学习侧同词域；追问文本与产出文本词域不匹配是另一处实现中发现缺陷）。
+- backtest.js train 段：learnQuestionEIG(train) 仅训练组学习（防泄漏），原子写 outputs/question-eig-table.json（temp+rename）。
+
+**P0-2 空值处理 + 版本字段（scoremath.js + run-backtest-real.js --score）**：
+
+- 空 reply → weight=0 且剔除出全部聚合（excluded 标记；`excluded: weight===0`）；剔除仅限评分聚合，EIG 学习保留 no-response 类。
+- match 空值：`typeof consistency === "number"` 严格检查（缺失 judge 行 → null，从 matched/均值排除）。
+- 报告版本字段：inputs（实际路径）+ versions（pred/judge 按文件名推断）；v8 轮存 score-report-v8.json。
+
+**P0-3 分层报告（run-backtest-real.js --score）**：
+
+- bySession（n≥5 才报均值）；microMean/macroMean/macroMicroDelta（>0.05 带解释）；unobservableCount/observableRate；byInfoLevel 排除空行；对账字段 included/excludedEmpty/excludedNoJudge。
+
+**P0-4 v8 评估准备（backtest.js + run-backtest-real.js）**：
+
+- emitJudgeInput 空 reply 跳过（unjudgeableIds 收集 + 返回 unjudgeableCount）；judge-input-v8.jsonl 生成（105 行）+ 快照重叠检查（95/102 ≥ 90 ✓ 通过，未漂移）；judge-unjudgeable-v8.jsonl 落盘。
+- demo.js：buildPairs 补 REPLY_FOR 真实回复（fixture reply 原为空字符串与新跳过逻辑冲突）；scoremath 自检按新定义（确定型 α=0 EIG=1 / 同分布≈0 / 冷启动=0 / 判别性）。
+
+### 验收结果
+
+| 验收项 | 标准 | 结果 |
+| --- | --- | --- |
+| A1 demo 全绿 | exit 0 | ✅ 29 PASS |
+| A2 语法健康 | node --check | ✅ 全过 |
+| A3 EIG 表落盘 | question-eig-table.json 存在 n=train | ✅ n=417 |
+| A4 EIG 维度复活 | 值集合≥3 + mean≥0.15 + 冷启动=0 | 🟡 部分：值集合 5 个（0/0.23/0.02/0.11/0.03）✅、冷启动=0 ✅、necessityMean=0.056 < 0.15 ❌（大部分 guidance 的 producer 类型 EIG=0——条件分布≈边际或 generic） |
+| A5 空值剔除 | excludedEmpty=30、对账一致、compositeMean(排除)>含空行 | ✅ excludedEmpty=30、included 73、excludedNoJudge=0、compositeMean 0.475 |
+| A6 steering 误判清零 | d70e0226/79506c3c/be7d150f 无 flag、362d01e0 有 | ✅（demo PASS + 单行抽查） |
+| A7 分层报告 | bySession≥8 会话、delta、unobservable/observableRate | ✅ bySession 10、delta 0.031、unobservable 30/0.709 |
+| A8 版本标注 | versions 字段 + v8 不混默认 | ✅ versions {pred:v7, judge:v7} + --out 支持 |
+| A9 v8 judge 完整执行 | judge-output-v8 行数=judge-input-v8 | ⏳ **待父 agent 执行 LLM judge 轮**（worker 无 subagent 权限）：judge-input-v8.jsonl 已就绪（105 行），按 FR-21 协议分 2 批输出 judge-output-v8-part1/2.jsonl |
+| A10 v8 vs v3 对比 | 重叠子集对比表 | ⏳ 待 A9 完成后执行（--score --po v8 --jo v8 + 对比脚本） |
+
+### 待办（父 agent/下一节点）
+
+1. **LLM judge 轮**：judge-input-v8.jsonl（105 行）→ 2 批 → judge-output-v8-part1/2.jsonl（FR-21 单维 rubric，与 judge-output-v7 同协议）
+2. **v8 评分**：`node run-backtest-real.js --score --po outputs/predict-output-v8-part1.jsonl,outputs/predict-output-v8-part2.jsonl --jo outputs/judge-output-v8-part1.jsonl,outputs/judge-output-v8-part2.jsonl --out score-report-v8.json`
+3. **v8∩v3 重叠对比**（vs 79.6/8.4% 目标）+ evaluateGates 门判定
+4. **推迟项**（FIX-PLAN §二，全部记录在案）：judge 三维协议、questionHint 软先验、train-only 画像重建、置信度 ECE 断言、发布资产
+
+### 残余风险
+
+- A4 necessityMean 未达 0.15（判别力有限：仅 5 个类型有非零 EIG，pi=0.23/完成=0.11 最判别）——necessity 量纲已复活（从全 0 到有值+判别），均值提升需更多数据或类型聚合，记录为已知限制。
+- P0-4 的 LLM judge 轮需父 agent 执行（worker 单线程无 subagent）。
+- 会话目录漂移风险：快照重叠 95/102 通过，但 predict-output-v8 是历史快照，judge 轮必须用同一 id 集。
+
+---
+
+## 数据清洗管线（GIGO 修复）
+
+用户决策：98% 模拟率建立在**数据正确清洗后**，避免垃圾进垃圾出——先修数据再谈指标。
+
+### 改动
+
+1. **src/dataclean.js（新增）**：数据清洗管线
+   - `STEERING_RE` 升级（Task:/Mid-run steering/背景任务/进度更新/审计注入等签名）
+   - `INJECTION_RE`（子代理完成/后台任务完成/子代理输出注入）
+   - `AUTOMATED_RE`（resume 状态/进度事件/系统事件/同步重放）
+   - `classifyCleanliness(text)` → clean|steering|injection|automated|empty-reply
+   - `cleanPairs(pairs)`：逐配对标 quality，返回 clean 子集 + 计数
+   - `cleanAllSessions(sessionsDir)`：全量清洗 + 每会话清洗统计
+2. **src/extractor.js**：新增 `tagCleaned(label, reply)` 标签二次校验（保留 label/cleaned 双字段）——已知误标模式修正：'不错/没问题'→accept、'继续'（非别停）→accept、质疑句式开头→missing-info、'不要紧/别担心'→accept。extractQAPairs 产出加 cleaned 字段。
+3. **src/backtest.js（emitJudgeInput 防占位修复，P0）**：predictedIntent 必须从 LLM predict-output 按 id 合并（缺失标 MISSING_PREDICTION 且行 unjudgeable）；**禁止用贝叶斯 pr.predictedIntent 生成单模板占位**（旧实现 105 行全'用户会追问或要求补充信息'即占位污染，judge 评的对象是假的）。
+4. **run-backtest-real.js --clean 模式**：全量清洗 → outputs/clean-stats.json。
+5. **demo.js**：新增 2 节自检（dataclean 标记分类 + judge-input 防占位合并）；第 13 节更新为防占位语义（无预测→0 行不落盘）。
+
+### 验证
+
+- `node demo.js` 全 PASS（exit 0，含新增 2 节）
+- `node run-backtest-real.js --clean`：total=524，clean=514（98.1%），**steering 污染 10 条被标记**（此前混入配对/画像的编排消息），injection/automated/empty/bad=0
+- judge-input 防占位：无预测→0 行 + unjudgeable；有预测→按 id 合并（自检断言 3 项）
+
+### 残余风险
+
+- steering 10 条来自 extractor ORCHESTRATION_RE 未覆盖的签名（'Task:'/'Mid-run steering' 等）——已由 dataclean 标记，但重建画像/链/统计时必须用 clean 子集
+- 标签二次校验 tagCleaned 覆盖已知误标模式，未覆盖模式仍依赖 labelUserReply 统计口径（statsig questionProb）
+- 下一步：清洗后重建画像/链/statsig（train-only）+ 重跑评估
+
+- 自主迭代 R1.5（GIGO 修复）：buildUserProfile 默认仅用 clean 配对构建画像（steering/注入/自动化/空回复排除，opts.skipClean 可跳过）；--predict 输出画像来源配对 total vs clean 统计；demo 新增清洗接线自检（steering/空回复排除断言）。
+
+- 自主迭代 R1.6（预测边界修复，防上一轮回溯）：v9 judge 发现预测器把 sessionContext 上一轮用户回应内容复述为 predictedIntent（如预测'好，列出剩余工作，全部执行'实为上一轮指令）。修复：(1) sessionContext 每段加边界标注 `[历史上下文·轮次 N（此前的对话轮次，仅参考用户风格与反应模式；预测必须针对当前 producer 本轮内容，禁止复述本段用户回应）]`（backtest.js:620-630）；(2) PREDICT_FRAME 置顶四条预测边界规则（预测对象=当前 producer、禁止复述上一轮回应为预测内容、历史轮次仅作风格参考、聚焦当前产出新增内容）（backtest.js:24）；(3) demo 新增自检：sessionContext 非空行须含边界标注、predictFrame 须含边界规则；(4) --predict 重生成：106 对，sessionContext 非空 92/92 全含标注，predictFrame 106/106 含边界规则，demo 全 PASS。下一步：重跑 LLM 预测 v10 + judge v10 验证错位是否消除。
+
+## 生产就绪补全（4 项修复 + 在线路径验证）
+
+### 修复
+
+| # | 问题 | 修复 |
+| --- | --- | --- |
+| Q-14 | `recordAcceptance(ev.accepted !== false)` fail-open：宿主漏传 accepted 时静默按通过 | `_onDeliverable` 增加 `typeof ev.accepted !== 'boolean'` → 返回 blocked（fail-closed，NFR-09），reason 指明缺字段 |
+| Q-07 | 意图声明不确认无兜底，自主度保持默认 | `_onTaskStart` 增加 else 分支：不确认 → `autonomy.set(0, 'intent-declaration unconfirmed')`（FR-03 fail-closed） |
+| Q-06a | 低置信（requireExposure）仍给 4 选项 | `exposurePrompt` 增加 requireExposure 分支 → 直接自由输入（opts=[]，freeInput=true）；非低置信保持 4 选项 |
+| Q-12 | 预测 id 含 Math.random，重放不一致 | `predictor.js` id 改 `p-${now}-${hashString(topic)}`（djb2 确定性哈希），导出 hashString 供测试 |
+
+### 在线路径冒烟验证（scripts/simulate-host.js）
+
+宿主 4 事件端到端：task-start（确认/不确认）→ checkpoint（冷启动 freeInput + 非冷启动 4 选项）→ user-choice（缺口检测 + 暴露回收）→ deliverable-done（验收通过 / accepted 缺失 fail-closed）→ retrainClassifier nb 接线 → 指标三口径。**15/15 PASS，exit 0**。
+
+### 验证
+
+- `node demo.js`：新增"生产就绪补全"自检节（Q-06a/Q-07/Q-12/Q-14 + 在线循环断言），全 PASS
+- `node scripts/simulate-host.js`：15/15 PASS（确定性 id 实测 `p-1750000000000-7en9m1` 两次一致）

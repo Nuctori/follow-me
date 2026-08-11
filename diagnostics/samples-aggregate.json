@@ -1,0 +1,15 @@
+{
+  "total": 1918,
+  "byLabel": {
+    "accept": 1202,
+    "missing-info": 490,
+    "reject": 197,
+    "major-change": 14,
+    "minor-change": 15
+  },
+  "advN": 226,
+  "guidN": 490,
+  "sessionCount": 138,
+  "sessionsDir": "C:/Users/Nuctori/.pi/agent/sessions",
+  "seed": 20250811
+}

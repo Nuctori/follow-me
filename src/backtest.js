@@ -1,0 +1,1006 @@
+/**
+ * 提灯（Lantern）v0.1 — 离线回测（FR-20/NFR-02）
+ * QA 配对 + walk-forward 80/20 + 基线（总猜 accept）+ Wilson 下界 + 定期重建模拟。
+ * 不过拟合：模型只在数据组上构建/重建，验证组只评估。
+ */
+const fs = require("fs");
+const path = require("path");
+const { IntentStore } = require("./store");
+const { extractQAPairs, extractSignals } = require("./extractor");
+const { predict, isGap } = require("./predictor");
+const { learnNaiveBayes, DEFAULT_TAU } = require("./classifier");
+const { learnQuestionEIG } = require("./scoremath");
+const { buildDimensions } = require("./dimensions");
+const { computeInfoScore } = require("./infodim");
+const { buildHistoryIndex, retrieveRelated } = require("./rag");
+const { activateDims } = require("./dimgraph");
+const { buildThinkingProfile, detectDirectCmd } = require("./calib");
+const { jumpChainMatch, loadJumpProfile } = require("./jumpchain");
+const { loadSessionChain, summarizeSessionChain } = require("./chainify");
+/**
+ * LLM AI 维度：predict 推理框架（predict-input 的 predictFrame 字段）。
+ * 指导预测器按三步推理：①画像维度激活 ②信息量评估 ③思维模拟预测。
+ */
+const PREDICT_FRAME =
+	"预测边界规则（最高优先，违反即错位）：①预测对象 = 当前 producer（本轮产出）——预测用户会对'本轮产出'做出什么下一轮反应；②禁止复述/引用上一轮用户回应作为 predictedIntent 内容（若你的预测内容与 sessionContext 中任何一段[用户回应]雷同 = 预测错位，必须重写为对当前 producer 的直接预测）；③sessionContext 中的历史轮次仅用于参考'用户风格与反应模式'，绝不作为预测内容本身；④当 producer 与上一轮话题相关时，预测应聚焦'用户对当前产出新增内容/新状态的即时反应'，而非重复上一轮已发生的事。\n推理框架（LLM AI 维度）：按三步推理后输出预测——①画像维度激活：识别与当前产出最相关的用户画像维度（见 profile8L/profileSummary/thinkingProfile/维度层级）并说明它们如何影响用户的反应；②信息量评估：基于 infoScore 与 infoComponents 判断当前输入信息是否充分——不充分时预测 guidance（追问）并说明缺什么信息；③思维模拟：站在该用户的思维模式上（见 thinkingProfile 与 jumpChains——用户可能的批判点与话题跳跃推理链）模拟他会如何反应（接受/小幅调整/方向调整/拒绝/追问），输出 intentCategory + confidence + predictedIntent（一句话） + basis（引用画像维度、跳跃链与信息量证据）。\n置信度校准规则（通用机制，acceptPrior 为 per-user 数据统计估计）：accept 类预测 confidence 上限 = min(0.9, acceptPrior + 0.2)——**除非 directCmdHint 非空**（会话上下文检测到用户执行指令词，如'干/继续修/好，开始/全部一起'，用户正连续下达执行指令）：该场景用户倾向直接执行（accept/minor-change）而非追问，accept/minor-change 置信上限提高至 min(0.9, acceptPrior + 0.35)；直接下令类回复（'干 继续做'/'继续修'/'好，开始'）应预测 accept/minor-change 而非 guidance。**questionHint 非空时（会话上下文或产出含质问句式：为什么/为何/能否/能不能/要不要/是否/吗/？等）该场景用户在质疑/追问/批判检查——必须预测 guidance 或 minor-change（批判检查），不得预测 accept；此时 directCmdHint 已被抑制，即使上下文含'好/开始'等词也以质问信号为准**。除非当前产出有明确收口信号（验收清单全绿、用户已显式批准）才允许更高；guidance/批判检查类预测置信度不受此限。高置信 accept 必须同时满足：产出完整可验收 + 画像无批判性关切未响应 + acceptPrior 支撑，否则降为 partially-aligned 或 guidance 并暴露。";
+
+/** Wilson score 下界（95%） */
+function wilsonLower(p, n) {
+	if (n === 0) return 0;
+	const z = 1.96;
+	const denom = 1 + (z * z) / n;
+	const center = (p + (z * z) / (2 * n)) / denom;
+	const margin =
+		(z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / denom;
+	return Math.max(0, center - margin);
+}
+
+/**
+ * FR-22：LLM 预测类别 → 正则标签映射（机械比对仅展示，主指标 = judge 意图一致性）。
+ * LLM 预测器类别：accept / minor-change / major-change / reject / guidance（追问/补充）。
+ */
+const CATEGORY_TO_LABEL = {
+	accept: "accept",
+	"minor-change": "minor-change",
+	"major-change": "major-change",
+	reject: "reject",
+	guidance: "missing-info",
+};
+const VALID_CATEGORIES = new Set(Object.keys(CATEGORY_TO_LABEL));
+
+/**
+ * FR-21：读回 judge-output.jsonl（LLM 评判器产物）计算 NFR-02 主指标。
+ * 扫描会话树递归提取 QA 配对（FR-20，FR-21 数据扩展）
+ * 递归遍历 sessionsDir 下全部 *.jsonl（含嵌套 run-N 子代理会话，includeNested=true 默认）。
+ * 跨文件去重 = 消息级 msgId（resume/fork 重复序列化保留原始事件 id）。
+ * 绝不按内容/文本去重——同一用户对同一 topic 的多次真实回应（不同消息 id）必须全部保留。
+ * 分层统计：root=根层平铺文件、topLevel=一层目录下平铺、nested=更深嵌套（run-N 子代理会话）。
+ * @param {string} sessionsDir
+ * @param {(fp:string)=>string} [sessionIdOf]
+ * @param {object} [opts] {includeNested=true}
+ */
+function collectQAPairs(sessionsDir, sessionIdOf, opts = {}) {
+	const includeNested = opts.includeNested !== false;
+	const all = [];
+	let badTotal = 0;
+	const seen = new Set(); // 全局消息 id 去重（不绑 sessionId：resume 重复序列化在不同文件，sessionId 不同）
+	const layerCounts = { root: 0, topLevel: 0, nested: 0 };
+	const push = (p, layer) => {
+		if (!p.msgId) return; // extractor 保证 msgId 必有（无 id 行有 fallback 指纹）
+		if (!seen.has(p.msgId)) {
+			seen.add(p.msgId);
+			all.push(p);
+			layerCounts[layer] = (layerCounts[layer] || 0) + 1;
+		}
+	};
+	const walk = (dir, depth) => {
+		let entries;
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const ent of entries) {
+			const fp = path.join(dir, ent.name);
+			if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+				const layer = depth === 0 ? "root" : depth === 1 ? "topLevel" : "nested";
+				const { pairs, badLines } = extractQAPairs(fp, sessionIdOf ? sessionIdOf(fp) : fp);
+				for (const q of pairs) push(q, layer);
+				badTotal += badLines.length;
+			} else if (ent.isDirectory() && includeNested) {
+				walk(fp, depth + 1);
+			}
+		}
+	};
+	walk(sessionsDir, 0);
+	walk(sessionsDir, 0);
+	return { pairs: all, badTotal, layerCounts };
+}
+
+/**
+ * FR-22 补充：用户画像构建（充分建模——LLM 预测器的建模依据，模拟用户思维）。
+ * 扫全部历史会话，输出描述性聚合画像。泄漏红线：画像不含任何"配对的具体标签结果"
+ * （无逐对答案/无按配对 id 的标签）——只有全局聚合比例与风格统计。在线部署时用户模型
+ * 就是建在所有历史上的，含验证组会话的画像构建等价于部署形态。
+ * @param {string} sessionsDir
+ * @param {object} [opts] {includeNested=true}
+ * @returns {{l0Entries, reactionStats, styleNotes, dominantTopics, pairCount, badLines}}
+ */
+function buildUserProfile(sessionsDir, opts = {}) {
+	const { pairs, badTotal } = collectQAPairs(sessionsDir, null, {
+		includeNested: opts.includeNested !== false,
+	});
+	// 数据清洗（用户决策：98% 建立在数据正确清洗后，避免垃圾进垃圾出）
+	// 默认清洗：仅 clean 配对参与画像/反应统计/维度构建；opts.skipClean=true 可跳过。
+	let profilePairs = pairs;
+	let cleanInfo = null;
+	if (!opts.skipClean) {
+		const { cleanPairs } = require("./dataclean");
+		const res = cleanPairs(pairs);
+		profilePairs = res.clean;
+		cleanInfo = { total: pairs.length, clean: res.clean.length, cleanRate: Math.round(res.cleanRate * 1000) / 1000, counts: res.counts };
+	}
+	// 1. L0 品味条目：从用户回复提取信号（extractSignals），按 key 累积证据数
+	const l0 = new Map();
+	for (const p of profilePairs) {
+		if (!p.reply || typeof p.reply !== "string") continue;
+		const sigs = extractSignals({ content: p.reply, ts: p.ts, sessionId: p.sessionId });
+		for (const s of sigs) {
+			const cur = l0.get(s.key);
+			if (cur) {
+				cur.nEvidence += 1;
+				cur.value = Math.max(cur.value, s.value);
+			} else {
+				l0.set(s.key, { key: s.key, value: s.value, nEvidence: 1 });
+			}
+		}
+	}
+	const l0Entries = [...l0.values()]
+		.sort((a, b) => b.nEvidence - a.nEvidence)
+		.slice(0, 15);
+	// 2. 反应分布（描述性聚合，来自全部配对标签——非逐对答案）
+	let accept = 0,
+		guidance = 0,
+		adversarial = 0,
+		unobservable = 0;
+	for (const p of profilePairs) {
+		if (p.label === "accept") accept += 1;
+		else if (p.label === "missing-info") guidance += 1;
+		else if (["reject", "minor-change", "major-change"].includes(p.label)) adversarial += 1;
+		else unobservable += 1;
+	}
+	const n = profilePairs.length || 1;
+	const reactionStats = {
+		acceptRate: Math.round((accept / n) * 1000) / 1000,
+		guidanceRate: Math.round((guidance / n) * 1000) / 1000,
+		adversarialRate: Math.round((adversarial / n) * 1000) / 1000,
+		unobservableRate: Math.round((unobservable / n) * 1000) / 1000,
+		n: profilePairs.length,
+	};
+	// 3. 语言风格：短确认词率 / 提问率 / 指令性表达率 + 常用追问词
+	const CONFIRM = new Set(["好", "可以", "ok", "OK", "对", "同意", "继续", "就这样", "开始", "批准", "采纳", "行", "好，开始"]);
+	const INSTRUCTION = /^(请|帮我|把|需要|必须|要|不要|先|然后|对了)/;
+	const QUESTION_WORDS = ["为什么", "怎么", "什么", "说明", "具体", "举例", "细节", "是否"];
+	const questionWords = new Map();
+	let confirmFreq = 0,
+		questionFreq = 0,
+		instructionFreq = 0,
+		replies = 0;
+	for (const p of profilePairs) {
+		const r = (p.reply || "").trim();
+		if (!r) continue;
+		replies += 1;
+		if (CONFIRM.has(r) || (r.length <= 4 && CONFIRM.has(r))) confirmFreq += 1;
+		if (/[?？]/.test(r)) {
+			questionFreq += 1;
+			for (const w of QUESTION_WORDS) if (r.includes(w)) questionWords.set(w, (questionWords.get(w) || 0) + 1);
+		}
+		if (INSTRUCTION.test(r)) instructionFreq += 1;
+	}
+	const styleNotes = {
+		replies,
+		confirmShortWordRate: replies ? Math.round((confirmFreq / replies) * 1000) / 1000 : 0,
+		questionRate: replies ? Math.round((questionFreq / replies) * 1000) / 1000 : 0,
+		instructionRate: replies ? Math.round((instructionFreq / replies) * 1000) / 1000 : 0,
+		topQuestionWords: [...questionWords.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([w]) => w),
+	};
+	// 4. 主要领域词（producer + reply 高频领域词）
+	const DOMAIN = ["代码", "插件", "建模", "审计", "测试", "重构", "优化", "部署", "配置", "数据", "设计", "文档", "脚本", "接口", "架构", "会话", "成本", "质量", "错误", "日志"];
+	const topicCounts = new Map();
+	for (const p of profilePairs) {
+		const text = String(p.topic || "") + " " + String(p.reply || "");
+		for (const w of DOMAIN) if (text.includes(w)) topicCounts.set(w, (topicCounts.get(w) || 0) + 1);
+	}
+	const dominantTopics = [...topicCounts.entries()]
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, 6)
+		.map(([w, c]) => `${w}(${c})`);
+	// 5. 自动维度发现（FR-23）：用户回复语料 → 启发式聚类维度（词云簇，不手动预设）
+	const userReplies = profilePairs
+		.map((p) => p.reply)
+		.filter((r) => r && typeof r === "string" && r.trim().length >= 2);
+	let dimensions = [];
+	if (userReplies.length >= 8) {
+		try {
+			dimensions = buildDimensions(userReplies, { minClusters: 10, maxClusters: 40, maxClustersTop: 15 });
+		} catch {
+			dimensions = []; // 维度发现失败不阻断画像
+		}
+	}
+	return { l0Entries, reactionStats, styleNotes, dominantTopics, dimensions, pairCount: profilePairs.length, badLines: badTotal, cleanInfo };
+}
+
+/** FR-22 补充：画像 → 紧凑文本摘要（predict-input 的 userModelSummary） */
+function summarizeUserProfile(profile) {
+	if (!profile) return "（无画像）";
+	const parts = [];
+	if (profile.l0Entries && profile.l0Entries.length) {
+		parts.push(`L0品味: ${profile.l0Entries.map((e) => `${e.key}(v=${e.value},n=${e.nEvidence})`).join("; ")}`);
+	} else {
+		parts.push("L0品味: 暂无");
+	}
+	const r = profile.reactionStats || {};
+	if (profile.pairCount) {
+		parts.push(`用户反应风格: accept=${r.acceptRate} 追问=${r.guidanceRate} 对抗=${r.adversarialRate} 未观测=${r.unobservableRate} (配对n=${profile.pairCount})`);
+	}
+	const s = profile.styleNotes || {};
+	if (s.replies) {
+		parts.push(`语言风格: 短确认词率=${s.confirmShortWordRate} 提问率=${s.questionRate} 指令率=${s.instructionRate} 常用追问词=[${(s.topQuestionWords || []).join(",")}]`);
+	}
+	if (profile.dominantTopics && profile.dominantTopics.length) {
+		parts.push(`主要领域: ${profile.dominantTopics.join(", ")}`);
+	}
+	if (profile.dimensions && profile.dimensions.length) {
+		parts.push(
+			`自动维度: ${profile.dimensions
+				.slice(0, 6)
+				.map((d) => `${d.name}[${(d.words || []).slice(0, 4).join(" ")}](cov=${d.coverage})`)
+				.join("; ")}`,
+		);
+	}
+	// FR-23 语义维度通道：LLM 从用户语料归纳的语义维度（若存在则并入画像）
+	const semDims = loadSemanticDimensions();
+	if (semDims.length) {
+		parts.push(
+			`语义维度: ${semDims
+				.slice(0, 12)
+				.map((d) => `${d.name}(${d.description})`)
+				.join(" | ")}`,
+		);
+	}
+	return parts.join(" | ");
+}
+
+/**
+ * FR-23：读取 LLM 语义维度档案（outputs/user-dimensions-llm.json，容错：缺失/损坏返回空数组）
+ * @returns {Array<{name, description, keywords, coverage, reactionPattern}>}
+ */
+function loadSemanticDimensions() {
+	const candidates = [
+		path.join(process.cwd(), "outputs", "user-dimensions-llm.json"),
+		path.join(__dirname, "..", "outputs", "user-dimensions-llm.json"),
+	];
+	for (const f of candidates) {
+		if (!fs.existsSync(f)) continue;
+		try {
+			const arr = JSON.parse(fs.readFileSync(f, "utf8"));
+			if (Array.isArray(arr)) return arr;
+		} catch {
+			/* 损坏则忽略，走下一候选 */
+		}
+	}
+	return [];
+}
+
+/**
+ * 8 层画像（outputs/user-8layer-profile.json：L1..L8 每层 pattern 数组）读取，容错。
+ * @returns {object|null} {layers: {L1:[{name,strength,conf,description,example}],...}} 或 null
+ */
+function loadProfile8L() {
+	const candidates = [
+		path.join(process.cwd(), "outputs", "user-8layer-profile.json"),
+		path.join(__dirname, "..", "outputs", "user-8layer-profile.json"),
+	];
+	for (const f of candidates) {
+		if (!fs.existsSync(f)) continue;
+		try {
+			const obj = JSON.parse(fs.readFileSync(f, "utf8"));
+			if (obj && obj.layers && typeof obj.layers === "object") return obj;
+		} catch {
+			/* 损坏则忽略 */
+		}
+	}
+	return null;
+}
+
+/**
+ * 8 层画像 → 紧凑摘要（predict-input 的 profile8L 字段）。
+ * 相关性排序：条目 name/description 与 producer 或激活维度名子串包含 → 【相关】排前；
+ * 每层取 top ≤2 条，格式 `L2【相关】:条目名(强度/conf)`。
+ * @param {string} producer
+ * @param {object|null} profile8
+ * @param {string[]} activeDims 激活的语义维度名
+ * @returns {string} 摘要文本（无画像返回空串）
+ */
+function summarizeProfile8L(producer, profile8, activeDims) {
+	if (!profile8 || !profile8.layers) return "";
+	const text = String(producer || "");
+	const parts = [];
+	for (const layer of ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8"]) {
+		// 兼容两种形态：layers.L1 = [pattern...]（数组）或 layers.L1 = {styleProfile: [pattern...]}（对象套数组）
+		let items = profile8.layers[layer];
+		if (items && !Array.isArray(items)) {
+			items = Object.values(items).find((v) => Array.isArray(v)) || [];
+		}
+		if (!Array.isArray(items) || items.length === 0) continue;
+		const scored = items.map((it) => {
+			const name = String(it.name || "");
+			const desc = String(it.description || "");
+			const related =
+				(text && name && text.includes(name)) ||
+				(text && desc && text.length >= 8 && desc.slice(0, 60).includes(text.slice(0, 8))) ||
+				(Array.isArray(activeDims) && activeDims.some((d) => name.includes(d) || (d && d.includes(name))));
+			return { it, related };
+		});
+		scored.sort((a, b) => (b.related ? 1 : 0) - (a.related ? 1 : 0));
+		for (const { it, related } of scored.slice(0, 2)) {
+			parts.push(`${layer}${related ? "【相关】" : ""}:${it.name || ""}(${it.strength || "?"}/${it.conf ?? "?"})`);
+		}
+	}
+	return parts.join(" | ");
+}
+
+/**
+ * 读取数据驱动维度图层级（outputs/dimension-graph.json）容错。
+ * @returns {{hubDims:string[],midDims:string[],surfaceDims:string[]}|null}
+ */
+function loadDimGraphLayers() {
+	const candidates = [
+		path.join(process.cwd(), "outputs", "dimension-graph.json"),
+		path.join(__dirname, "..", "outputs", "dimension-graph.json"),
+	];
+	for (const f of candidates) {
+		if (!fs.existsSync(f)) continue;
+		try {
+			const obj = JSON.parse(fs.readFileSync(f, "utf8"));
+			if (obj && obj.layers) return obj.layers;
+		} catch {
+			/* 损坏则忽略 */
+		}
+	}
+	return null;
+}
+
+/**
+ * 激活维度的层级标注（predict-input 的 dimLayer 字段）。
+ * @param {string[]} activeDims activateDims 输出
+ * @param {object|null} layers loadDimGraphLayers 输出
+ * @returns {{activeDims:string[], layerMap:object, summary:string}}
+ */
+function buildDimLayer(activeDims, layers) {
+	const layerMap = { hub: [], mid: [], surface: [], unknown: [] };
+	const empty = { hubDims: [], midDims: [], surfaceDims: [] };
+	const L = layers || empty;
+	for (const d of activeDims || []) {
+		if (L.hubDims && L.hubDims.includes(d)) layerMap.hub.push(d);
+		else if (L.midDims && L.midDims.includes(d)) layerMap.mid.push(d);
+		else if (L.surfaceDims && L.surfaceDims.includes(d)) layerMap.surface.push(d);
+		else layerMap.unknown.push(d);
+	}
+	const summary = `激活维度=${(activeDims || []).length} hub=${layerMap.hub.length} mid=${layerMap.mid.length} surface=${layerMap.surface.length} unknown=${layerMap.unknown.length}`;
+	return { activeDims: activeDims || [], layerMap, summary };
+}
+
+/**
+ * 结构化画像（USP 式：OF 客观事实 / SC 主观特征 / bigFive / values）读取。
+ * 结构化画像（USP 式：OF 客观事实 / SC 主观特征 / bigFive / values）读取。
+ * 文件 outputs/user-profile-structured.json 由 LLM 从语料样本提取（父会话执行）。
+ * 容错：缺失/损坏返回 null。
+ * @returns {object|null}
+ */
+function loadStructuredProfile() {
+	const candidates = [
+		path.join(process.cwd(), "outputs", "user-profile-structured.json"),
+		path.join(__dirname, "..", "outputs", "user-profile-structured.json"),
+	];
+	for (const f of candidates) {
+		if (!fs.existsSync(f)) continue;
+		try {
+			const obj = JSON.parse(fs.readFileSync(f, "utf8"));
+			if (obj && typeof obj === "object") return obj;
+		} catch {
+			/* 损坏则忽略，走下一候选 */
+		}
+	}
+	return null;
+}
+
+/**
+ * 结构化画像 → 紧凑文本摘要（predict-input 的 profileSummary；不存在时回退 userModelSummary）。
+ * 覆盖 OF/SC/bigFive/values 四段，长值截断 60 字符。
+ * @param {object|null} sp
+ * @returns {string|null} 无法摘要返回 null
+ */
+function summarizeStructuredProfile(sp) {
+	if (!sp) return null;
+	const fmt = (v) => {
+		const s = typeof v === "string" ? v : JSON.stringify(v);
+		return s && s.length > 60 ? s.slice(0, 60) + "…" : s;
+	};
+	const parts = [];
+	for (const [layer, label] of [
+		["OF", "客观事实(OF)"],
+		["SC", "主观特征(SC)"],
+		["bigFive", "大五人格"],
+		["values", "价值观"],
+	]) {
+		const v = sp[layer];
+		if (!v || typeof v !== "object" || Object.keys(v).length === 0) continue;
+		parts.push(
+			`${label}: ${Object.entries(v)
+				.map(([k, val]) => `${k}=${fmt(val)}`)
+				.join("; ")}`,
+		);
+	}
+	return parts.length ? parts.join(" | ") : null;
+}
+
+/**
+ * 自动选 tau（诊断修复轮：F-3 归一化 + 高 prior 桶使固定 tau=1.5 数学不可达——prior>0.67 时 LR=post/prior 恒 <1.5）。
+ * 用 train 内部分割（前 80% 训练、后 20% 选 tau），walk-forward 合法——验证组永远最后用，严禁验证组调参。
+ * 用 train 内部分割（前 80% 训练、后 20% 选 tau），walk-forward 合法——验证组永远最后用，严禁验证组调参。
+ * 指标 = min(advGuidAcc, passAcc)：防单一桶过拟合（guidance 占多数时全猜 guidance 得高分但 pass 崩）。
+ * tau 语义 = LR 门槛（后验/先验），必须 ≥1：LR<1 表示特征把该桶压到先验以下（特征反对），不应输出该桶——
+ * 修复前扫描含 0.5..0.9（LR<1 也输出），guidance 先验 0.647 主导下恒输出 guidance（R-1 单模板退化的直接机制）。
+ */
+function selectTau(train, fallback) {
+  const split = Math.floor(train.length * 0.8);
+  const subTrain = train.slice(0, split);
+  const subVal = train.slice(split);
+  if (subVal.length < 10) return fallback;
+  const nbSub = learnNaiveBayes(subTrain);
+  let best = { tau: fallback, acc: -1 };
+  for (const tau of [1.0, 1.2, 1.5, 2.0, 2.5]) {
+    let advGuidC = 0, advGuidN = 0, passC = 0, passN = 0;
+    for (const p of subVal) {
+      if (p.label === "unobservable") continue;
+      const pr = predict({ topic: p.topic, store: {}, evidenceCount: 999, now: p.ts, nb: nbSub, tau });
+      const hit = !isGap(pr.expectedChoice, p.label);
+      if (p.label === "accept") {
+        passN += 1;
+        if (hit) passC += 1;
+      } else {
+        advGuidN += 1;
+        if (hit) advGuidC += 1;
+      }
+    }
+    const advGuidAcc = advGuidN > 0 ? advGuidC / advGuidN : 0;
+    const passAcc = passN > 0 ? passC / passN : 0;
+    const score = Math.min(advGuidAcc, passAcc);
+    if (score > best.acc) best = { tau, acc: score };
+  }
+  return best.tau;
+}
+
+/**
+ * walk-forward 回测
+ * @param {object} opts {pairs, splitRatio=0.8, windowDays=30, windowSessions=50, seedSignals=[], modelFile=tmp}
+ */
+function runBacktest(opts) {
+	const splitRatio = opts.splitRatio ?? 0.8;
+	const windowDays = opts.windowDays ?? 30;
+	const windowSessions = opts.windowSessions ?? 50;
+	// 自动选 tau（train 内部分割，验证组不参与——严禁验证组调参）
+	const classifyTau = opts.classifyTau ?? (opts.pairs && opts.pairs.length > 0 ? selectTau(opts.pairs.slice().sort((a, b) => (a.ts || 0) - (b.ts || 0)).slice(0, Math.floor(opts.pairs.length * splitRatio)), DEFAULT_TAU) : DEFAULT_TAU);
+	const pairs = opts.pairs.slice().sort((a, b) => a.ts - b.ts); // 时间序（防泄漏）
+	if (pairs.length === 0) return { total: 0, error: "no QA pairs" };
+
+	const splitAt = Math.floor(pairs.length * splitRatio);
+	const train = pairs.slice(0, splitAt);
+	const test = pairs.slice(splitAt);
+	if (train.length === 0 || test.length === 0)
+		return { total: pairs.length, error: "split empty" };
+
+	// 数据组：构建模型（种子证据 + 定期重建模拟 FR-19 + 对抗/引导分类器学习）
+	const store = new IntentStore(
+		opts.modelFile ||
+			path.join(require("os").tmpdir(), `lantern-bt-${process.pid}.json`),
+	);
+	for (const s of opts.seedSignals || [])
+		store.applySignal(s, train[0]?.ts ?? Date.now());
+	// 分类器：仅在训练组学习（验证组只读，walk-forward 防泄漏）。粗特征 + Laplace，参数见 classifier.js
+	const nb = learnNaiveBayes(train);
+	// EIG 表（diag-math §1）：追问-答案条件分布，仅 train 段学习（防泄漏），原子写 outputs/question-eig-table.json
+	const eigTable = learnQuestionEIG(train);
+	if (opts.eigTableFile) {
+		try {
+			const tmp = `${opts.eigTableFile}.tmp`;
+			fs.writeFileSync(tmp, JSON.stringify(eigTable));
+			fs.renameSync(tmp, opts.eigTableFile);
+		} catch (e) {
+			/* 表写入失败不阻塞回测（评分侧冷启动全 EIG=0） */
+		}
+	}
+	let rebuiltAt = 0;
+	for (const p of train) {
+		// 重建点模拟：窗口内（windowDays 天 / windowSessions 会话）信号累积 → 重建
+		if (p.ts - rebuiltAt > windowDays * 86400000) {
+			const windowSignals = [];
+			for (const q of train)
+				if (p.ts - q.ts <= windowDays * 86400000)
+					windowSignals.push({
+						signal: {
+							type: "inferred",
+							layer: "L0",
+							key: "taste.rebuild",
+							value: 0.5,
+							confidence: 0.4,
+							evidence: [
+								{ type: "inferred", quote: "window", at: q.sessionId },
+							],
+							ts: q.ts,
+						},
+						ts: q.ts,
+					});
+			store.rebuild(windowSignals.slice(0, windowSessions), p.ts);
+			rebuiltAt = p.ts;
+		}
+	}
+
+	// 验证组：只评估（不过拟合）；会话状态跟踪（诊断修复轮 C：advSeen/guidSeen/stage 特征，无泄漏）
+	let correct = 0;
+	let last10Correct = 0;
+	let observed = 0;
+	let baselineCorrect = 0;
+	const last10 = [];
+	// 分层桶（NFR-02 对抗/引导主门；pass 受默认效应不作门）
+	let advCorrect = 0,
+		advN = 0,
+		guidCorrect = 0,
+		guidN = 0,
+		passCorrect = 0,
+		passN = 0;
+	const sessTotal = {};
+	for (const p of test) sessTotal[p.sessionId] = (sessTotal[p.sessionId] || 0) + 1;
+	const sessState = new Map(); // sessionId -> {adv, guid, pass, idx}
+	// FR-21：judge 协议输入收集（验证组每对一行）
+	const judgeLines = [];
+	const unjudgeableIds = [];
+	let judgeId = 0;
+	// FR-22：predict 协议输入收集 + LLM 预测回读比对（机械比对仅展示）
+	const predictLines = [];
+	let pairCount = 0;
+	const sessPairs = new Map(); // sessionId -> 此前配对（含 unobservable 的真实用户回应，交互风格上下文）
+	const userModelSummary = opts.userProfile
+		? summarizeUserProfile(opts.userProfile)
+		: (() => {
+				const t = store.load().taste || {};
+				const keys = Object.keys(t);
+				if (keys.length === 0) return "冷启动（无 L0 条目）";
+				return keys
+					.slice(0, 20)
+					.map((k) => `${k}(v=${t[k].value},n=${t[k].nEvidence})`)
+					.join("; ");
+		  })();
+	// 核心维度升级（用户决策：信息量维度 + LLM AI 维度 + USP 式结构化画像）
+	// - profileSummary：结构化画像（OF/SC/bigFive/values）摘要，不存在则回退 userModelSummary
+	// - infoProfile：供 computeInfoScore 提取主题关键词（画像维度 + 语义维度），构建一次避免每对重读
+	const structuredSummary = summarizeStructuredProfile(loadStructuredProfile());
+	const infoProfile = {
+		...(opts.userProfile || {}),
+		semanticDims: loadSemanticDimensions(),
+	};
+	// RAG 相关历史检索（引用增强，用户决策 + 研究启发式 SeCom/PTKB）：
+	// 索引只含数据组（train）配对——验证组 reply 是答案，检索到即泄漏。
+	// 8 层画像 + 维度图层级（数据驱动）：producer 激活维度 → 相关层条目 + 层级标注。
+	const ragIndex = opts.enableRag !== false ? buildHistoryIndex(train) : { docs: [] };
+	const profile8 = loadProfile8L();
+	const dimGraphLayers = loadDimGraphLayers();
+	const semDimsForActivate = loadSemanticDimensions();
+	// 置信度先验校准（用户决策：数据驱动 acceptPrior，非恒定 0.15）：
+	// acceptPrior = 反应统计的可观测 accept 率（accept/(accept+guidance+adversarial)，≈0.3），
+	// 无统计时默认 0.3；再按执行指令场景逐行提升（adjustAcceptPriorForDirectCmd）。
+	const rs = (opts.userProfile && opts.userProfile.reactionStats) || null;
+	let statsPrior = null;
+	if (rs && typeof rs.acceptRate === "number") {
+		const observed = rs.acceptRate + (rs.guidanceRate || 0) + (rs.adversarialRate || 0);
+		if (observed > 0) statsPrior = rs.acceptRate / observed; // 可观测归一（unobservable 不稀释先验）
+	}
+	const acceptPrior =
+		statsPrior != null && statsPrior > 0 && statsPrior <= 0.9 ? Math.min(0.6, Math.max(0.2, statsPrior)) : 0.3;
+	const thinkingProfile = buildThinkingProfile(profile8);
+	// 跳跃推理链（per-user 档案）：全局加载一次，每行按 producer 匹配（发散跳跃拆解为推理链维度）
+	const jumpProfile = loadJumpProfile();
+	// 会话链抽象（用户决策：会话 → 链，逐层抽象，预测时注入相关链供 AI 参考思维模式）
+	const chainsDir = opts.chainsDir || path.join(process.cwd(), "chains");
+	const chainCache = new Map(); // sessionId -> 链摘要（避免重复读文件）
+	const chainSummaryOf = (sessionId) => {
+		if (!sessionId) return null;
+		if (!chainCache.has(sessionId)) {
+			chainCache.set(sessionId, summarizeSessionChain(loadSessionChain(sessionId, chainsDir), 3));
+		}
+		return chainCache.get(sessionId);
+	};
+	let predictRows = null;
+	let predictById = null;
+	if (opts.predictOutput) {
+		predictRows = readPredictOutput(opts.predictOutput, opts.emitPredictInput);
+		predictById = predictRows && !predictRows.error ? predictRows.byId : null;
+	}
+	let llmCorrect = 0,
+		llmObserved = 0,
+		llmPassC = 0,
+		llmPassN = 0,
+		llmAdvGuidC = 0,
+		llmAdvGuidN = 0;
+	for (const p of test) {
+		const st = sessState.get(p.sessionId) || { adv: 0, guid: 0, pass: 0, idx: 0 };
+		const ctx = { advSeen: st.adv, guidSeen: st.guid, stage: st.idx / Math.max(1, sessTotal[p.sessionId] || 1) };
+		st.idx += 1; // 配对序号推进（含 unobservable，stage 反映真实对话位置）
+		// FR-22：会话交互风格上下文（本会话此前配对，含 unobservable 的真实用户回应；最多 3 个，producer/reply 各截断 150）
+		// 边界标注（预测错位修复）：明确这些是历史轮次（上一轮等），仅作风格参考；预测对象 = 当前 producer 本轮内容
+		const hist = sessPairs.get(p.sessionId) || [];
+		const histStart = Math.max(0, hist.length - 3);
+		const sessionContext = hist
+			.slice(-3)
+			.map(
+				(h, i) =>
+					`[历史上下文·轮次 ${histStart + i + 1}（此前的对话轮次，仅参考用户风格与反应模式；预测必须针对当前 producer 本轮内容，禁止复述本段用户回应）]\n[产出] ${String(h.topic || "").slice(0, 150)}\n[用户回应] ${String(h.reply || "").slice(0, 150)}`,
+			)
+			.join("\n");
+		hist.push({ topic: p.topic, reply: p.reply });
+		sessPairs.set(p.sessionId, hist);
+		if (p.label === "unobservable") continue; // 无法判定不计（FR-17）
+		const pairId = p.msgId || `pair-${++pairCount}`;
+		const pr = predict({
+			topic: p.topic,
+			store,
+			evidenceCount: store.evidenceCount(),
+			now: p.ts,
+			nb,
+			tau: classifyTau,
+			ctx,
+		});
+		if (opts.emitJudgeInput) {
+			// 数据清洗（GIGO 修复）：predictedIntent 必须从 LLM predict-output 按 id 合并（judge 评判对象 = LLM 预测）。
+			// 缺失预测标 MISSING_PREDICTION 且该行 unjudgeable——禁止用贝叶斯 pr.predictedIntent 生成单模板占位
+			// （旧实现 105 行全'用户会追问或要求补充信息'即占位污染）。
+			const replyTxt = String(p.reply || "").trim();
+			const llmPred = predictById ? predictById.get(pairId) : null;
+			const hasPrediction = !!llmPred && typeof llmPred.predictedIntent === "string";
+			if (!replyTxt || !hasPrediction) {
+				unjudgeableIds.push(pairId);
+			} else {
+				judgeId += 1;
+				judgeLines.push(
+					JSON.stringify({
+						id: pairId,
+						producer: String(p.topic || "").slice(0, 800),
+						reply: String(p.reply || "").slice(0, 800),
+						predictedIntent: llmPred.predictedIntent,
+						intentCategory: llmPred.intentCategory || null,
+						confidence:
+							Number.isFinite(Number(llmPred.confidence))
+								? Math.round(Number(llmPred.confidence) * 100) / 100
+								: null,
+						sessionId: p.sessionId,
+						ts: p.ts,
+					}),
+				);
+			}
+		}
+		// FR-22：predict-input 行（LLM 预测器输入：产出 + 会话上下文 + 用户模型摘要 + 会话内先验反应
+		// + 核心维度升级：infoScore 信息量维度 + profileSummary 结构化画像 + predictFrame LLM-AI 推理框架
+		// + RAG 相关历史（relatedHistory）+ 8 层画像相关层（profile8L）+ 激活维度层级（dimLayer））
+		if (opts.emitPredictInput) {
+			const info = computeInfoScore(String(p.topic || ""), infoProfile);
+			// RAG 相关历史（引用增强）：此前类似场景下用户怎么反应——索引只含 train（无泄漏）
+			const related = ragIndex ? retrieveRelated(String(p.topic || ""), ragIndex, 3) : [];
+			const activeDims = activateDims(String(p.topic || ""), semDimsForActivate);
+			const profile8Summary = summarizeProfile8L(String(p.topic || ""), profile8, activeDims);
+			const dimLayerInfo = buildDimLayer(activeDims, dimGraphLayers);
+			// 跳跃推理链（per-user 档案）：producer 命中触发模式 → 预测可能的话题跳跃（发散跳跃拆解为推理链）
+			const jumpChains = jumpChainMatch(String(p.topic || ""), jumpProfile, 3);
+			// 会话链（用户决策：会话抽象成链，预测注入相关链供 AI 参考思维模式）：
+			// sessionChain = 当前预测所在会话的链摘要；relatedChains = RAG 相关历史配对所在会话的思维链摘要
+			const sessionChain = chainSummaryOf(p.sessionId) || "本会话未抽象";
+			const relatedChainParts = [];
+			for (const r of related) {
+				const cs = chainSummaryOf(r.sessionId);
+				if (cs) relatedChainParts.push(`[#${r.rank} 会话链] ${cs}`);
+			}
+			// 执行指令检测（directCmdHint，v8 收紧：质问信号/技术实现类产出抑制，防'为什么切换不了 max'等误判）：
+			// 从会话上下文用户回应（全词表）+ 当前产出前部（强指令子集，防'发布/提交'等产出描述词误报）
+			const directCmd = detectDirectCmd(sessionContext || "", String(p.topic || "").slice(0, 80));
+			const directCmdHint = directCmd.hit
+				? `检测到执行指令词"${directCmd.word}"（会话上下文/产出显示用户正连续下达执行指令——该场景倾向直接执行 accept/minor-change 而非追问）`
+				: "";
+			// 质问信号（questionHint，v8 新增）：会话上下文或产出含质问句式（为什么/能否/要不要/吗/？等）
+			// → 该语境用户在质疑/追问/批判检查，directCmdHint 已被抑制，预测须为 guidance/minor 批判检查
+			const questionHint = directCmd.question
+				? `检测到质问/追问句式（会话上下文或产出含"为什么/为何/能否/能不能/可不可以/要不要/是否/吗/呢/？"等——该语境用户在质疑/追问/批判检查，须预测 guidance 或 minor-change 批判检查，不得预测 accept）`
+				: "";
+			predictLines.push(
+				JSON.stringify({
+					id: pairId,
+					producer: String(p.topic || "").slice(0, 1200),
+					sessionContext: sessionContext || "",
+					sessionChain,
+					relatedChains: relatedChainParts.join("\n") || "",
+					relatedHistory: related.length
+						? related.map((r) => `[#${r.rank}] 此前产出: ${r.producerSnippet}\n    用户当时回应: ${r.userReply}`).join("\n")
+						: "",
+					profile8L: profile8Summary,
+					dimLayer: JSON.stringify(dimLayerInfo),
+					jumpChains: JSON.stringify(jumpChains),
+					userModelSummary,
+					profileSummary: structuredSummary || userModelSummary,
+					infoScore: info.score,
+					infoComponents: info.components,
+					infoComponents: info.components,
+					infoEvidence: info.evidence,
+					predictFrame: PREDICT_FRAME,
+					thinkingProfile,
+					acceptPrior,
+					directCmdHint,
+					questionHint,
+					priorUserReaction: `advSeen=${st.adv},guidSeen=${st.guid},acceptSeen=${st.pass},stage=${(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)}`,
+					sessionId: p.sessionId,
+					ts: p.ts,
+				}),
+			);
+		}
+		// FR-22：LLM 预测机械比对（仅展示不设门；主指标 = judge 意图一致性）
+		if (predictById) {
+			const prr = predictById.get(pairId);
+			if (prr) {
+				const cat = CATEGORY_TO_LABEL[prr.intentCategory];
+				if (cat) {
+					const lhit = cat === p.label;
+					if (p.label !== "missing-info") {
+						llmObserved += 1;
+						if (lhit) llmCorrect += 1;
+					}
+					if (p.label === "accept") {
+						llmPassN += 1;
+						if (lhit) llmPassC += 1;
+					} else {
+						llmAdvGuidN += 1;
+						if (lhit) llmAdvGuidC += 1;
+					}
+				}
+			}
+		}
+		const hit = !isGap(pr.expectedChoice, p.label); // 机械类别比对（FR-04）
+		if (p.label !== "missing-info") {
+			if (hit) {
+				correct += 1;
+				last10Correct += 1;
+			}
+			observed += 1;
+			if (p.label === "accept") baselineCorrect += 1; // 基线：总猜 accept
+			last10.push(hit);
+			if (last10.length > 10) {
+				const shifted = last10.shift();
+				if (shifted) last10Correct -= 1;
+			}
+		}
+		// 分层口径（NFR-02）：对抗 = 用户推翻/修改；引导 = 追问/补充；pass = accept
+		if (p.label === "accept") {
+			if (hit) passCorrect += 1;
+			passN += 1;
+			st.pass += 1;
+		} else if (p.label === "missing-info") {
+			if (hit) guidCorrect += 1;
+			guidN += 1;
+			st.guid += 1; // 预测后才更新会话状态（模拟在线：选择发生后再学习）
+		} else {
+			if (hit) advCorrect += 1;
+			advN += 1;
+			st.adv += 1;
+		}
+		sessState.set(p.sessionId, st);
+	}
+	// FR-21：judge 输入落盘（验证组全部配对，judge 只读文本不依赖正则标签）
+	if (opts.emitJudgeInput && judgeLines.length > 0) {
+		try {
+			fs.mkdirSync(path.dirname(opts.emitJudgeInput), { recursive: true });
+			fs.writeFileSync(opts.emitJudgeInput, judgeLines.join("\n") + "\n");
+		} catch (e) {
+			return { total: pairs.length, error: `judge input write failed: ${e.message}` };
+		}
+	}
+	// FR-22：predict 输入落盘（LLM 预测器输入）
+	if (opts.emitPredictInput && predictLines.length > 0) {
+		try {
+			fs.mkdirSync(path.dirname(opts.emitPredictInput), { recursive: true });
+			fs.writeFileSync(opts.emitPredictInput, predictLines.join("\n") + "\n");
+		} catch (e) {
+			return { total: pairs.length, error: `predict input write failed: ${e.message}` };
+		}
+	}
+	if (observed === 0)
+		return { total: pairs.length, error: "no observed test pairs" };
+
+	const accuracy = correct / observed;
+	const advGuidN = advN + guidN;
+	const advGuidAcc = advGuidN > 0 ? (advCorrect + guidCorrect) / advGuidN : 0;
+	// 主门：对抗+引导合并样本准确率 ≥ 0.5 且样本数 ≥ 20；不足 → 门挂起（不 pass 不 fail）
+	let mainGate;
+	if (advGuidN < 20)
+		mainGate = {
+			status: "suspended",
+			acc: Math.round(advGuidAcc * 1000) / 1000,
+			n: advGuidN,
+		};
+	else
+		mainGate = {
+			status: advGuidAcc >= 0.5 ? "passed" : "failed",
+			acc: Math.round(advGuidAcc * 1000) / 1000,
+			n: advGuidN,
+		};
+	return {
+		total: pairs.length,
+		train: train.length,
+		test: test.length,
+		observed,
+		accuracy: Math.round(accuracy * 1000) / 1000,
+		baseline: Math.round((baselineCorrect / observed) * 1000) / 1000,
+		wilsonLower: Math.round(wilsonLower(accuracy, observed) * 1000) / 1000,
+		last10Accuracy: Math.round((last10Correct / 10) * 1000) / 1000,
+		// 分层信号准确率（NFR-02）
+		adversarialAcc: advN ? Math.round((advCorrect / advN) * 1000) / 1000 : 0,
+		adversarialN: advN,
+		guidanceAcc: guidN ? Math.round((guidCorrect / guidN) * 1000) / 1000 : 0,
+		guidanceN: guidN,
+		passAcc: passN ? Math.round((passCorrect / passN) * 1000) / 1000 : 0,
+		passN,
+		mainGate,
+		gates: {
+			aboveBaseline: accuracy > baselineCorrect / observed,
+			last10AtLeast60: last10Correct / 10 >= 0.6,
+			wilsonLower: Math.round(wilsonLower(accuracy, observed) * 1000) / 1000,
+		},
+		badLines: opts.badLines ?? 0,
+		// FR-21：judge 协议输出元信息
+		judgeInputPath: opts.emitJudgeInput || null,
+		judgeInputCount: opts.emitJudgeInput ? judgeLines.length : 0,
+		unjudgeableCount: opts.emitJudgeInput ? unjudgeableIds.length : 0,
+		unjudgeableIds,
+		// FR-22：predict 协议输出元信息 + LLM 机械比对（仅展示）
+		predictInputPath: opts.emitPredictInput || null,
+		predictInputCount: opts.emitPredictInput ? predictLines.length : 0,
+		llmAccuracy: llmObserved ? Math.round((llmCorrect / llmObserved) * 1000) / 1000 : null,
+		llmPassAcc: llmPassN ? Math.round((llmPassC / llmPassN) * 1000) / 1000 : null,
+		llmAdvGuidAcc: llmAdvGuidN ? Math.round((llmAdvGuidC / llmAdvGuidN) * 1000) / 1000 : null,
+		llmObserved,
+		llmPassN,
+		llmAdvGuidN,
+		llmMissing: predictRows ? predictRows.missing.length : 0,
+	};
+}
+
+/** NFR-02 门判定：主门（对抗/引导）+ 辅门（整体 vs 基线） */
+function evaluateGates(result) {
+	if (!result || result.error)
+		return { pass: false, reason: result?.error || "no result" };
+	const main = result.mainGate || {};
+	let mainPass, mainReason;
+	if (main.status === "suspended") {
+		mainPass = false;
+		mainReason = `样本不足，门挂起（n=${main.n}<20）`;
+	} else {
+		mainPass = main.status === "passed";
+		mainReason = `mainGate=${main.status}（acc=${main.acc}, n=${main.n}）`;
+	}
+	const auxPass = result.gates.aboveBaseline && result.gates.last10AtLeast60;
+	const pass = mainPass && auxPass;
+	return {
+		pass,
+		mainGate: main.status,
+		reason: pass
+			? "gates passed"
+			: `gates failed: ${mainReason}; aboveBaseline=${result.gates.aboveBaseline}, last10=${result.gates.last10AtLeast60} (acc=${result.accuracy}, base=${result.baseline})`,
+	};
+}
+
+/**
+ * FR-21：读回 judge-output.jsonl（LLM 评判器产物）计算 NFR-02 主指标。
+ * 输入行：{id, consistency: 0-100, verdict: consistent|partially-aligned|misaligned|under-specified, mismatchDims[], comment, sessionId?}
+ * verdict 缺省时按 consistency 推断。主门：n≥50 且 均值≥70 且 misaligned 占比 ≤30%（不足 → suspended）。
+ */
+function readJudgeOutput(file) {
+	if (!fs.existsSync(file)) return { n: 0, error: "judge output not found" };
+	let rows;
+	try {
+		rows = fs
+			.readFileSync(file, "utf8")
+			.split("\n")
+			.filter((l) => l.trim())
+			.map((l) => JSON.parse(l));
+	} catch (e) {
+		return { n: 0, error: `judge output parse failed: ${e.message}` };
+	}
+	let sum = 0;
+	let n = 0;
+	const verdictDist = {};
+	const bySession = {};
+	for (const r of rows) {
+		const c = Number(r.consistency);
+		if (!Number.isFinite(c)) continue;
+		sum += c;
+		n += 1;
+		const v =
+			r.verdict || (c > 80 ? "consistent" : c >= 50 ? "partially-aligned" : "misaligned");
+		verdictDist[v] = (verdictDist[v] || 0) + 1;
+		const s = r.sessionId || "?";
+		bySession[s] = bySession[s] || { sum: 0, n: 0 };
+		bySession[s].sum += c;
+		bySession[s].n += 1;
+	}
+	const mean = n ? sum / n : 0;
+	const misalignedRate = n ? (verdictDist.misaligned || 0) / n : 0;
+	const underRate = n ? (verdictDist["under-specified"] || 0) / n : 0;
+	const mainGatePass = n >= 50 && mean >= 70 && misalignedRate <= 0.3;
+	const bySessionMean = {};
+	for (const [k, v] of Object.entries(bySession))
+		bySessionMean[k] = Math.round((v.sum / v.n) * 10) / 10;
+	return {
+		n,
+		meanConsistency: Math.round(mean * 10) / 10,
+		verdictDist,
+		misalignedRate: Math.round(misalignedRate * 1000) / 1000,
+		underSpecifiedRate: Math.round(underRate * 1000) / 1000,
+		mainGate: mainGatePass ? "passed" : n < 50 ? "suspended" : "failed",
+		mainGatePass,
+		bySession: bySessionMean,
+	};
+}
+/**
+ * FR-22：读回 predict-output.jsonl（LLM 预测器产物）。
+ * 输入行：{id, intentCategory: accept|minor-change|major-change|reject|guidance, confidence 0-1, predictedIntent, basis}
+ * 校验：id 完整性（与 predict-input 全量 id 比对，缺失列入 missing）+ intentCategory 合法性（非法列入 invalid）。
+ * @param {string} file predict-output.jsonl 路径
+ * @param {string} [inputFile] predict-input.jsonl 路径（缺省则不查 id 完整性）
+ * @returns {{n, valid, invalid: string[], missing: string[], byId: Map}}
+ */
+function readPredictOutput(file, inputFile) {
+	if (!fs.existsSync(file)) return { n: 0, error: "predict output not found", byId: new Map() };
+	let rows;
+	try {
+		rows = fs
+			.readFileSync(file, "utf8")
+			.split("\n")
+			.filter((l) => l.trim())
+			.map((l) => JSON.parse(l));
+	} catch (e) {
+		return { n: 0, error: `predict output parse failed: ${e.message}`, byId: new Map() };
+	}
+	const byId = new Map();
+	const invalid = [];
+	for (const r of rows) {
+		if (!r.id || typeof r.id !== "string") {
+			invalid.push("row-without-id");
+			continue;
+		}
+		if (!VALID_CATEGORIES.has(r.intentCategory)) {
+			invalid.push(`${r.id}:bad-category:${r.intentCategory}`);
+			continue;
+		}
+		byId.set(r.id, r);
+	}
+	const missing = [];
+	if (inputFile && fs.existsSync(inputFile)) {
+		const ids = new Set();
+		for (const l of fs.readFileSync(inputFile, "utf8").split("\n")) {
+			if (!l.trim()) continue;
+			try {
+				const obj = JSON.parse(l);
+				if (obj && typeof obj.id === "string") ids.add(obj.id);
+			} catch {
+				/* 坏行跳过 */
+			}
+		}
+		for (const id of ids) if (!byId.has(id)) missing.push(id);
+	}
+	return { n: rows.length, valid: byId.size, invalid, missing, byId };
+}
+
+module.exports = {
+	runBacktest,
+	evaluateGates,
+	wilsonLower,
+	collectQAPairs,
+	readJudgeOutput,
+	readPredictOutput,
+	buildUserProfile,
+	summarizeUserProfile,
+	loadSemanticDimensions,
+	loadStructuredProfile,
+	summarizeStructuredProfile,
+	loadProfile8L,
+	summarizeProfile8L,
+	loadDimGraphLayers,
+	buildDimLayer,
+	PREDICT_FRAME,
+};

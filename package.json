@@ -1,0 +1,39 @@
+{
+  "name": "follow-me",
+  "version": "0.1.0",
+  "description": "提灯（Lantern）— 用户意图代言人：分析用户 QA 对话构建思维模型，LLM 模拟用户思维预测反应，自动追问细化/审计交付（wish coding）",
+  "main": "src/index.js",
+  "bin": {
+    "follow-me": "bin/follow-me.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "demo": "node demo.js",
+    "test": "node demo.js",
+    "backtest": "node run-backtest-real.js",
+    "clean": "node run-backtest-real.js --clean"
+  },
+  "keywords": [
+    "user-modeling",
+    "intent-prediction",
+    "personalization",
+    "llm",
+    "agent",
+    "wish-coding",
+    "user-simulation"
+  ],
+  "license": "MIT",
+  "files": [
+    "src",
+    "bin",
+    "README.md",
+    "LICENSE",
+    "examples"
+  ],
+  "repository": {
+    "type": "git",
+    "url": ""
+  }
+}
