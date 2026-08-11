@@ -9,3 +9,6 @@ __pycache__/
 *.pyc
 data/
 .DS_Store
+
+# 开发运行时（不进发布）
+.pi/
