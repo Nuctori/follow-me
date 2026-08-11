@@ -337,6 +337,15 @@ for (const f of seedCandidates) {
 	}
 }
 opts.seedSignals = seedSignals;
+// v15：惯用句式学习（从语料统计用户高频固定句式，producer 场景命中 → 预测方向）
+{
+	const { learnPhrasesFromFile } = require("./src/phrases");
+	const learned = learnPhrasesFromFile(corpusFile);
+	if (learned.length) {
+		opts.phrases = learned;
+		console.error(`[phrases] 语料确证句式 ${learned.length} 类: ${learned.map((x) => `${x.id}×${x.count}`).join(", ")}`);
+	}
+}
 if (judgeMode) opts.emitJudgeInput = judgeInput;
 if (predictMode) opts.emitPredictInput = predictInput;
 if (predictOutput) opts.predictOutput = predictOutput;

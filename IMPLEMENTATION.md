@@ -708,3 +708,57 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 3. `demo.js` 新增 16.7 节自检（5 场景：采纳习惯/放宽/方法批判门控/上下文质问/自问质疑），v12 的 ae1 断言适配（basis 从'快速决策'改'采纳习惯'），全 PASS。
 
 **验证**：node demo.js 全 PASS；--predict 107 行 adoptExecCount 18/107（收口类场景真实触发比例，受控不误报）；node --check 语法通过（PREDICT_FRAME 重建过程中 LSP 误报 89 条，实际 exit 0）。
+
+## v14 短采纳 + 上下文跳跃抑制（自主迭代轮）
+
+**问题**（v13 judge part2 剩余失分）：
+
+- 867e6f83：用户"好，用这个方案，安装插件"（短采纳）被预测追问——短采纳误判
+- 80139a1d/d2fdc5f9：用户转向新话题（状态耦合图/信息 queue）时，预测仍在验收/选型收敛旧话题——上下文跳跃话题带偏
+
+**修复**：
+
+1. **短采纳识别增强**（jumpchain.detectAdoptExec + backtest.emitPredictInput）：新增 `confirmHabit` 参数（会话上下文含"好/继续/可以/行"短确认词 → 采纳习惯信号）；confirmHabit 时 ctxSoft（问号信号）不阻止——短采纳优先；backtest 层 adoptExec 命中时抑制 questionHint 输出
+2. **上下文跳跃抑制**（jumpchain.detectContextJump 新增 + backtest.contextJumpHint 字段 + PREDICT_FRAME v14 规则）：最近用户回应含转向信号（另一个/可以考虑/方向/新想法…）且 producer 与最近回应 2-gram 主题重叠 ≤1 → contextJumpHint；收口/决策类 producer（选型/验收/放行）与最近回应零重叠 → 同样触发；触发时预测 guidance 方向而非具体话题
+3. **2-gram 重叠**（v14 fix）：中文无分词，连续词生成字符 2-gram（英文按单词）——修复"状态耦合图" vs "状态耦合图的实现方案"长串零匹配
+
+**验证**：
+
+- demo.js 新增 16.8 节（adoptExec 3 断言 + contextJump 4 断言）——全 PASS
+- 真实数据：contextJumpHint 10/107 触发，adoptExecHint 16→19（confirmHabit 增强）
+
+## v15 句式学习 + adoptExec 强收口仲裁（自主迭代轮）
+
+**背景**：v14 judge 95 例退步（60.1/21.1% vs v13 70.8/14.6%）——adoptExec 无条件优先于 questionHint（'好'子串在任意上下文命中即触发，实际追问被判 accept）+ contextJump 计数阈值过松 + 惯用验收句式（'交叉审计是否足够简单优雅完备'）被误读为技术追问。
+
+**改动**：
+
+1. `src/phrases.js`（新）：惯用句式学习——10 类句式模式（audit-simplicity/dont-lazy/by-the-way/adopt-recommend/continue-until/subagent-audit/ask-recommend/why-question/readiness-gap/retry-continue），`learnPhrases` 从用户语料统计频率（matchAll 全局正则克隆），`matchPhrases` 按 producer 场景触发（minCount=2 防拍脑袋）。
+2. `src/jumpchain.js`：
+   - `STRONG_CLOSE_WORDS`（发布/提交/推送/合并/CI 全绿/验收通过/已推送 等明确完成信号）；
+   - `detectAdoptExec` v15 收紧：acceptSeen≥1 与 confirmHabit 路径必须叠加 strongClose 才 hit（修复 v14 '好'子串误伤）；
+   - `detectContextJump` 阈值改比例（2-gram 重叠率 <0.15 即话题不同步，替代原计数 ≤1）。
+3. `src/backtest.js`：
+   - v15 仲裁层：`strongClose` 计算 + `adoptPriority = adoptExec.hit && strongClose && 无 method-critique`——冲突时强收口才 adoptExec 优先，否则 questionHint 优先（保守回 v13）；
+   - confirmHabit 检测收紧（会话上下文最后 120 字符 + 独立词正则，防 '好' 子串误伤）；
+   - `phraseHints` 字段注入 predict-input（句式命中 → 预测方向对齐句式）；
+   - PREDICT_FRAME 追加 v15 规则段（句式命中方向 + adoptExec 仲裁）。
+4. `run-backtest-real.js`：`learnPhrasesFromFile(corpusFile)` → `opts.phrases`（真实语料 300 条样本确证 6 类句式）。
+5. `demo.js`：更新 v12/v14 断言（强收口语义）+ 新增 16.9 自检（句式学习/未确证不触发/adoptExec 强收口仲裁/contextJump 比例阈值）。
+
+**验证**：node demo.js 全 PASS（含 16.9 v15 自检）；--predict 真实数据 phraseHints 命中 + strongClose 29/107 + 语料确证 6 句式。
+
+## 自主迭代轮 R2：v11 回退（微调负收益确认）
+
+**背景**：v11（metaJump 元层跳转建模）为指标峰值（74.8/16%）。v12-v15 的小步微调（adoptExecHint 采纳执行优先 / contextJumpHint 上下文跳跃抑制 / 句式强制方向）连续净负收益——轨迹：v11 74.8/16 → v12 67.1/13.6 → v13 70.8/14.6 → v14 60.1/21.1 → v15 55.9/27.7%（严格锚点 judge）。每个微调修一个洞、凿开另一个，是单回路盲修振荡的教科书案例。
+
+**回退内容（v11-config）**：
+
+1. PREDICT_FRAME 裁剪到 v11：保留边界纪律（对象=当前 producer、禁止复述上一轮）+ 三步推理 + 置信度校准（directCmdHint/questionHint 软先验/acceptPrior）+ 元层跳转优先 + 方向优先 + 短接受识别；移除 v12 采纳执行优先/过度批判抑制/元层类型细化、v13 话题精确度、v14 上下文跳跃抑制、v15 惯用句式/采纳执行仲裁全部强制规则。
+2. questionHint 仲裁回退：移除 v15 adoptPriority（adoptExec 覆盖质问信号）——质问句式直接决定 questionHint（软先验，不得预测 accept），adoptExec 仅作参考。
+3. contextJumpHint/phraseHints：检测函数保留（demo 单元测试仍覆盖），输出降为参考字段（contextJumpHint/`phraseHints`），PREDICT_FRAME 无对应强制规则。
+4. emitPredictInput 输出 version=v11-config 标记。
+
+**保留（正收益）**：metaJump 元层跳转建模（method-critique/process-challenge/new-directive/tool-operation/design-philosophy）+ 边界纪律 + 信息量置信度规则 + 数据清洗管线（GIGO）+ judge 协议（三维评分）。
+
+**教训（写死进 IMPLEMENTATION 防复发）**：预测策略的每个微调必须**全量 judge 验证**（≥80 样本），禁止小样本/单轮确认后继续叠加；指标以 v11-config 为回归基线，新改动不超 v11 即回退。

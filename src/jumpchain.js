@@ -143,6 +143,8 @@ const ADOPT_PRODUCER_CRITICAL = ["为什么", "为何"];
 // v13：上下文侧弱质问信号（用户质问/追问语境）——阻止；producer 侧忽略（markdown 问号密集）
 const ADOPT_CTX_SOFT = ["怎么", "能否", "能不能", "可不可以", "是否", "要不要", "吗", "呢", "？", "?"];
 const ADOPT_SHORT_CONFIRM = ["好", "可以", "继续", "行", "就这样", "OK", "ok", "干", "开始"];
+// v15：强收口词（producer 明确完成信号）——adoptExec 与 questionHint 冲突时的仲裁依据
+const STRONG_CLOSE_WORDS = ["发布", "提交", "推送", "合并", "合并到", "CI 全绿", "全绿", "验收通过", "已推送", "已提交", "版本", "release", "deploy", "上线", "收尾", "完成交付"];
 
 /**
  * 采纳执行模式检测（v13：采纳习惯学习 + 阈值放宽）
@@ -170,10 +172,23 @@ function detectAdoptExec(producerText, sessionContext = "", prior = {}) {
 		return { hit: false, basis: "含强批判触发（方法批判/明确否定/自问质疑），不适用采纳执行模式" };
 	}
 	const acceptSeen = Number(prior.acceptSeen) || 0;
-	// v13 (a)：acceptSeen≥1 且收口类 → 采纳倾向提升（采纳习惯优先，ctxSoft 不阻止——
-	// 用户常在上轮追问后的收尾轮给出'采纳+指令'，此时上下文含问号属正常历史，不应阻止）
+	// v15：强收口（producer 含明确完成信号，调用方可传入覆盖）
+	const strongClose = !!prior.strongClose || STRONG_CLOSE_WORDS.some((w) => s.includes(w));
+	// v15 收紧：历史采纳/短确认习惯路径必须叠加"强收口"才 hit——
+	// v14 教训：'好'子串误伤 + 无条件优先于 questionHint → 实际追问被判 accept（#45 类）
 	if (acceptSeen >= 1) {
-		return { hit: true, basis: `产出为方案/结论/完成类 + 会话内已接受 ${acceptSeen} 次（采纳习惯）→ 用户高概率'采纳+给执行指令'（accept/minor-change 而非追问）` };
+		if (strongClose) {
+			return { hit: true, basis: `产出为方案/结论/完成类 + 强收口信号 + 会话内已接受 ${acceptSeen} 次 → 高概率'采纳+给执行指令'（accept/minor-change 而非追问）` };
+		}
+		// 无强收口：历史接受不构成本轮采纳依据，回落上下文质问检查
+	}
+	// v14 教训（v15 收紧）：短确认习惯（'好'子串任意上下文命中即误伤）必须叠加强收口才 hit
+	const confirmHabit = !!prior.confirmHabit;
+	if (confirmHabit) {
+		if (strongClose) {
+			return { hit: true, basis: `产出为方案/结论/完成类 + 强收口信号 + 用户短确认习惯 → 采纳执行（accept/minor-change 而非追问）` };
+		}
+		// 无强收口：短确认习惯不构成本轮采纳依据
 	}
 	// v13：上下文侧质问信号阻止（用户质问/追问语境）；producer 侧忽略
 	const ctxSoft = ADOPT_CTX_SOFT.some((w) => ctx.includes(w));
@@ -188,4 +203,68 @@ function detectAdoptExec(producerText, sessionContext = "", prior = {}) {
 	return { hit: true, basis: "产出为方案/结论/完成类且无批判信号 → 用户高概率'采纳+给执行指令'（accept/minor-change 而非追问）" };
 }
 
-module.exports = { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, META_JUMP_RULES };
+// v14：上下文跳跃转向信号（最近用户回应提出新方向）
+const CTX_JUMP_SIGNALS = ["另一个", "可以考虑", "考虑一下", "方向", "新想法", "想法", "关于", "换个", "参考下", "能不能考虑", "有没有可能"];
+
+/**
+ * 上下文跳跃抑制（v14）：producer 话题与会话上下文最近用户回应明显不同步——
+ * 最近用户回应提出新方向（转向信号）而 producer 仍聚焦旧话题（主题重叠低）→
+ * 用户可能继续新方向或再次跳转，具体话题预测风险高，应预测 guidance 方向而非具体话题。
+ * 修复案例：80139a1d（producer 验收后台 worker vs 用户转向状态耦合图）、
+ * d2fdc5f9（producer 选型收敛 vs 用户问信息 queue）。
+ * @param {string} producer 代理产出文本
+ * @param {string} [sessionContext] 会话上下文（含 [产出]/[用户回应] 段）
+ * @returns {{hit:boolean, basis:string}}
+ */
+function detectContextJump(producer, sessionContext = "") {
+	const s = String(producer || "");
+	const ctx = String(sessionContext || "");
+	if (!s || !ctx) return { hit: false, basis: "无 producer 或会话上下文" };
+	// 提取最近 [用户回应] 段（[产出]…[用户回应]… 交替，取最后一段用户回应）
+	const segs = ctx.split(/\[产出\]|\[用户回应\]/);
+	const lastUser = (segs.filter((x) => x && x.trim()).pop() || "").trim();
+	if (!lastUser) return { hit: false, basis: "会话上下文无最近用户回应段" };
+	// 最近用户回应提出新方向（转向信号）
+	const jumpSig = CTX_JUMP_SIGNALS.some((w) => lastUser.includes(w));
+	// producer 与最近转向回应主题重叠（v14 fix：中文无分词 → 连续词生成字符 2-gram，
+	// 英文/数字按单词；避免'状态耦合图' vs '状态耦合图的实现方案' 长串零匹配）
+	const grams = (t) => {
+		const words = t.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, " ").split(/\s+/).filter((w) => w.length >= 2);
+		const out = [];
+		for (const w of words) {
+			if (/[a-zA-Z0-9]/.test(w)) {
+				out.push(w.toLowerCase());
+				continue;
+			}
+			for (let i = 0; i < w.length - 1; i++) out.push(w.slice(i, i + 2));
+		}
+		return out;
+	};
+	const lw = grams(lastUser);
+	const pw = new Set(grams(s));
+	const overlap = lw.filter((g) => pw.has(g)).length;
+	// v15：阈值改比例（重叠率 < 0.15 即话题不同步）——原 v14 计数阈值 <=1 在长回应下过于宽松
+	const overlapRatio = overlap / Math.max(1, lw.length);
+	if (!jumpSig) {
+		// v14：收口/决策类 producer（选型/收敛/验收/建议/定稿/放行/唯一）且与最近用户回应零/低重叠 →
+		// 用户在决策点跳转风险高（d2fdc5f9：producer 选型收敛 vs 用户问信息 queue 机制）
+		const DECISION_WORDS = ["选型", "收敛", "验收", "建议", "确定", "定稿", "批准", "放行", "唯一"];
+		const dec = DECISION_WORDS.some((w) => s.includes(w));
+		if (dec && overlapRatio < 0.15) {
+			return {
+				hit: true,
+				basis: `producer 为选型/验收收口类且与最近用户回应主题低重叠（2-gram 重叠率 ${overlapRatio.toFixed(2)}）→ 用户在决策点可能转向新话题，具体话题预测风险高 → 预测 guidance 方向（会追问或转向新关切）`,
+			};
+		}
+		return { hit: false, basis: "最近用户回应无转向信号（话题延续中）" };
+	}
+	if (overlapRatio < 0.15) {
+		return {
+			hit: true,
+			basis: `最近用户回应提出新方向（转向信号'${jumpSig}'），producer 未衔接该话题（2-gram 重叠率 ${overlapRatio.toFixed(2)}）→ 用户可能继续新方向或再次跳转，具体话题预测风险高 → 预测 guidance 方向（会追问或转向新关切）`,
+		};
+	}
+	return { hit: false, basis: `producer 与最近转向回应主题重叠率 ${overlapRatio.toFixed(2)}，话题同步` };
+}
+
+module.exports = { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS, META_JUMP_RULES };

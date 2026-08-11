@@ -1047,10 +1047,10 @@ console.log(`PASS  metaJump: design→[${mjDesign.map((x) => x.type).join("|")}]
 section("16.6 采纳执行模式 + 元层细化（v12）");
 const { detectAdoptExec } = require("./src/jumpchain");
 // 采纳执行：方案/结论/完成类产出 + 无批判信号 → hit
-const ae1 = detectAdoptExec("修复完成：5 个问题已解决，验证通过，建议按方案落地。", "", { acceptSeen: 3 });
+const ae1 = detectAdoptExec("修复完成：5 个问题已解决，验证通过，已推送，建议按方案落地。", "", { acceptSeen: 3 });
 assert.ok(ae1.hit, `方案/完成类产出触发采纳执行（got ${ae1.basis}）`);
-// v13 采纳习惯 → basis 标注采纳习惯
-assert.ok(ae1.basis.includes("采纳习惯"), `采纳习惯体现在 basis（got ${ae1.basis}）`);
+// v15：acceptSeen 路径需强收口（'已推送'）→ basis 标注强收口
+assert.ok(ae1.basis.includes("强收口"), `强收口体现在 basis（got ${ae1.basis}）`);
 // 批判触发 → 不 hit（'为什么'）
 const ae2 = detectAdoptExec("修复完成，但为什么只修了 2 个？", "", {});
 assert.ok(!ae2.hit, "含批判触发不触发采纳执行");
@@ -1063,7 +1063,7 @@ assert.ok(mjDP.some((x) => x.type === "design-philosophy"), `设计/抽象类产
 // 过度批判抑制：短执行/状态更新类产出 → 不触发 method-critique
 const mjShort = detectMetaJump("已推送，进度更新。", "");
 assert.ok(!mjShort.some((x) => x.type === "method-critique"), `短状态更新不触发 method-critique（got ${mjShort.map((x) => x.type).join("|")}）`);
-console.log(`PASS  v12: adoptExec=${ae1.hit}/${!ae2.hit}/${!ae3.hit} 采纳习惯=${ae1.basis.includes("采纳习惯")} designPhilosophy=${mjDP.some((x) => x.type === "design-philosophy")} shortExecSuppress=${!mjShort.some((x) => x.type === "method-critique")}`);
+console.log(`PASS  v12: adoptExec=${ae1.hit}/${!ae2.hit}/${!ae3.hit} 强收口=${ae1.basis.includes("强收口")} designPhilosophy=${mjDP.some((x) => x.type === "design-philosophy")} shortExecSuppress=${!mjShort.some((x) => x.type === "method-critique")}`);
 
 // ---------- 16.7 v13 采纳习惯学习 + 阈值放宽 ----------
 section("16.7 采纳习惯学习 + 阈值放宽（v13）");
@@ -1084,6 +1084,79 @@ const aeE = detectAdoptExec("修复完成，但为什么只修了 2 个？", "",
 assert.ok(!aeE.hit, "producer 自问质疑 → 不触发采纳执行");
 console.log(`PASS  v13: adoptExec=${aeA.hit}/${aeB.hit}/${!aeC.hit}/${!aeD.hit}/${!aeE.hit}`);
 
+// ---------- 16.8 v14 短采纳优先（confirmHabit）+ 上下文跳跃抑制（detectContextJump） ----------
+section("16.8 短采纳 + 上下文跳跃抑制（v14）");
+const { detectContextJump } = require("./src/jumpchain");
+// (a) confirmHabit（短确认习惯）→ 即使上下文含问号（ctxSoft）也命中（867e6f83：'好，用这个方案，安装插件'短采纳）
+// (a) confirmHabit + 强收口（v15：短确认习惯需叠加明确完成信号才命中——v14 '好'子串误伤修复）→ 即使上下文含问号也命中
+const aeF = detectAdoptExec("方案落地：发散核实 6 类攻击点已形成清单，可验证。已推送。", "用户: 这个方案真的可行吗？", { acceptSeen: 0, confirmHabit: true });
+assert.ok(aeF.hit, `confirmHabit + 强收口 → 短采纳优先于上下文问号（got ${aeF.basis}）`);
+// (b) 无 confirmHabit + 上下文问号 → 仍不命中（不破坏 v13 语义）
+const aeG = detectAdoptExec("方案落地：6 类攻击点已形成清单。", "用户: 这个真的可行吗？", { acceptSeen: 0, confirmHabit: false });
+assert.ok(!aeG.hit, "无 confirmHabit + 上下文质问 → 不触发采纳执行");
+// (c) confirmHabit 源自上下文短确认词（'好'）→ 命中
+// (c) confirmHabit + 强收口（'好，用这个方案'）→ 命中
+const aeH = detectAdoptExec("修复完成：全部验证通过，已推送，验收通过。", "用户: 好，用这个方案，安装插件。", { acceptSeen: 0, confirmHabit: true });
+assert.ok(aeH.hit, `短确认历史（'好'）+ 强收口 → 采纳执行（got ${aeH.basis}）`);
+// (c2) v15：confirmHabit 但无强收口 → 不走短确认路径（v14 '好'子串误伤修复；宽松兜底仍可能 hit 但 basis 不含短确认）
+const aeNoClose = detectAdoptExec("方案落地：发散核实 6 类攻击点已形成清单，可验证。", "用户: 好，用这个方案，安装插件。", { acceptSeen: 0, confirmHabit: true });
+assert.ok(!aeNoClose.basis.includes("短确认习惯"), `无强收口 + confirmHabit → 不走短确认路径（got ${aeNoClose.basis}）`);
+// (d) 上下文跳跃：最近用户回应提出新方向（'另一个可以考虑的方向'）而 producer 未衔接 → hit（80139a1d 型）
+const cj1 = detectContextJump("验收后台 worker 产物：改动严格限定 2 文件=基线 156+2，放行下一步执行。", "[产出] 后台 worker 交付完成\n[用户回应] 另一个可以考虑的方向：状态耦合图（State Dependency Graph）");
+assert.ok(cj1.hit, `话题切换 producer → contextJumpHit（got ${cj1.basis}）`);
+// (e) 上下文跳跃：producer 选型收敛 vs 用户问信息 queue → hit（d2fdc5f9 型）
+const cj2 = detectContextJump("选型收敛：pi-goal-pro 是唯一值得装的，建议安装。", "[产出] 选型分析\n[用户回应] pi 如何将信息 queue 起来，有现成机制吗？");
+assert.ok(cj2.hit, `话题不衔接 → contextJumpHit（got ${cj2.basis}）`);
+// (f) 无转向信号（话题延续）→ 不 hit
+const cj3 = detectContextJump("修复完成：CI 全绿，清单落地。", "[产出] 修复清单\n[用户回应] 好，继续");
+assert.ok(!cj3.hit, "话题延续（无转向信号）→ 不触发上下文跳跃");
+// (g) producer 与转向回应主题重叠（衔接了）→ 不 hit
+const cj4 = detectContextJump("状态耦合图的实现方案：按层构建依赖图。", "[产出] 后台 worker 交付\n[用户回应] 另一个可以考虑的方向：状态耦合图（State Dependency Graph）");
+assert.ok(!cj4.hit, "producer 衔接新方向 → 不触发上下文跳跃");
+console.log(`PASS  v14: adoptExec=${aeF.hit}/${!aeG.hit}/${aeH.hit}/${!aeNoClose.basis.includes("短确认习惯")} 确认习惯=${aeF.basis.includes("短确认习惯")} contextJump=${cj1.hit}/${cj2.hit}/${!cj3.hit}/${!cj4.hit}`);
+// ---------- 16.9 惯用句式学习 + adoptExec 强收口仲裁（v15） ----------
+section("16.9 惯用句式 + adoptExec 仲裁（v15）");
+const { learnPhrases, matchPhrases } = require("./src/phrases");
+const corpusV15 = [
+	"交叉审计是否足够简单优雅完备，然后发布",
+	"再开个 subagent 交叉审计，交叉审计是否足够内敛",
+	"别偷懒，完整还原 pongo2，然后再 ci 上跑",
+	"对了，继续开会审计，直到收敛内敛",
+	"好，按照你推荐的做",
+	"好，用这个方案，安装插件",
+];
+const learnedV15 = learnPhrases(corpusV15);
+// 1) 语料确证句式
+assert.ok(learnedV15.some((x) => x.id === "audit-simplicity"), "语料应学到 audit-simplicity 句式");
+assert.ok(learnedV15.some((x) => x.id === "dont-lazy"), "语料应学到 dont-lazy 句式");
+assert.ok(learnedV15.some((x) => x.id === "adopt-recommend"), "语料应学到 adopt-recommend 句式");
+// 2) producer 场景命中 → 方向
+const mV15Audit = matchPhrases("完成。最终交付总结：全部功能已实现，CI 全绿，可发布。", learnedV15);
+assert.ok(mV15Audit.some((x) => x.id === "audit-simplicity"), "收尾类 producer → audit-simplicity 命中");
+const mV15Lazy = matchPhrases("实现摘要：pongo2 已还原，60+ 过滤器覆盖。", learnedV15);
+assert.ok(mV15Lazy.some((x) => x.id === "dont-lazy"), "还原类 producer → dont-lazy 命中");
+// 3) 语料未确证句式不触发（minCount=2 防拍脑袋）
+const learnedThin = learnPhrases(["好，按照你推荐的做"]);
+assert.ok(matchPhrases("方案建议：采用 X 方案。", learnedThin).length === 0, "语料仅 1 次（<2）→ 不触发");
+// 4) contextJump 比例阈值（长回应 + 低重叠率仍命中）
+const cjV15 = detectContextJump("选型收敛：建议采用方案 A，理由充分。", "[产出] 选型分析\n[用户回应] pi 如何将信息 queue 起来，有现成机制吗？这是当前最关心的");
+assert.ok(cjV15.hit, `长回应 + 低重叠率 → contextJump 命中（比例阈值，got ${cjV15.basis}）`);
+console.log(`PASS  v15: 句式=${learnedV15.map((x) => x.id).join("|")} audit=${mV15Audit.length} dontLazy=${mV15Lazy.length} 未确证=${matchPhrases("方案建议", learnedThin).length} adoptClose=${aeF.hit}/${!aeNoClose.basis.includes("短确认习惯")} ctxJump=${cjV15.hit}`);
+
+// ---------- 16.9b v11 回退（微调负收益确认：v11 74.8/16 peak → v12 67.1 → v13 70.8 → v14 60.1 → v15 55.9） ----------
+section("16.9b v11 回退配置（PREDICT_FRAME + version）");
+const { PREDICT_FRAME: FRAME_V11 } = require("./src/backtest");
+const frame = String(FRAME_V11);
+// 保留 v11 核心规则
+assert.ok(frame.includes("元层跳转优先规则（v11"), "v11 元层跳转优先保留");
+assert.ok(frame.includes("方向优先规则（v11"), "v11 方向优先保留");
+assert.ok(frame.includes("短接受识别（v11"), "v11 短接受识别保留");
+assert.ok(frame.includes("禁止复述"), "边界纪律（禁止复述上一轮）保留");
+// 移除 v12+ 强制规则
+for (const banned of ["采纳执行模式优先（v12", "过度批判抑制（v12", "元层类型细化（v12", "话题精确度规则（v13", "上下文跳跃抑制规则（v14", "惯用句式命中规则（v15", "采纳执行仲裁规则（v15"]) {
+	assert.ok(!frame.includes(banned), `PREDICT_FRAME 不含 ${banned}`);
+}
+console.log("PASS  v11 回退: 元层跳转/方向优先/短接受/边界纪律保留，v12-v15 强制规则全部移除");
 // ---------- 16. 会话链抽象管线（chainify.js：会话 → 链，逐层抽象） ----------
 section("16. 会话链抽象管线（chainify.js）");
 const {
