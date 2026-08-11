@@ -1026,6 +1026,64 @@ const jcNone = jumpChainMatch("今天天气不错，周末打算出去走走。"
 assert.ok(jcNone.length === 0 || !jcNone.some((h) => h.jumpType), "无关产出不产生跳跃链命中");
 console.log(`PASS  jumpchain: 档案=${jumpProf.length}条 抽象链=[${jcAbstract[0]?.jumpType}] 完成→审计=[${jcAudit[0]?.jumpType}] 无关产出=${jcNone.length}`);
 
+// ---------- 16.5 v11 元层跳转检测（jumpchain.detectMetaJump） ----------
+section("16.5 元层跳转检测（jumpchain.detectMetaJump）");
+const { detectMetaJump } = require("./src/jumpchain");
+// 设计/方案类产出 → method-critique
+const mjDesign = detectMetaJump("这是新方案设计：分层架构模型与维度推导协议。", "");
+assert.ok(mjDesign.some((x) => x.type === "method-critique"), `设计类产出触发 method-critique（got ${mjDesign.map((x) => x.type).join("|")}）`);
+// 阻塞/等待语境 → process-challenge
+const mjBlocked = detectMetaJump("等待 subagent 返回中……", "用户问：为什么阻塞等待，无法中断吗");
+assert.ok(mjBlocked.some((x) => x.type === "process-challenge"), `阻塞语境触发 process-challenge（got ${mjBlocked.map((x) => x.type).join("|")}）`);
+// 完成/总结类产出 → new-directive
+const mjDone = detectMetaJump("完成。总结报告：全部任务收尾，清单如下。", "");
+assert.ok(mjDone.some((x) => x.type === "new-directive"), `完成类产出触发 new-directive（got ${mjDone.map((x) => x.type).join("|")}）`);
+// 无关产出 → 不触发（非元层跳转）
+const mjNone = detectMetaJump("今天天气不错，周末出去走走。", "");
+assert.ok(mjNone.length === 0, `无关产出不触发元层跳转（got ${mjNone.map((x) => x.type).join("|")}）`);
+console.log(`PASS  metaJump: design→[${mjDesign.map((x) => x.type).join("|")}] blocked→[${mjBlocked.map((x) => x.type).join("|")}] done→[${mjDone.map((x) => x.type).join("|")}] none=${mjNone.length}`);
+
+// ---------- 16.6 v12 采纳执行模式 + 元层类型细化 + 过度批判抑制 ----------
+section("16.6 采纳执行模式 + 元层细化（v12）");
+const { detectAdoptExec } = require("./src/jumpchain");
+// 采纳执行：方案/结论/完成类产出 + 无批判信号 → hit
+const ae1 = detectAdoptExec("修复完成：5 个问题已解决，验证通过，建议按方案落地。", "", { acceptSeen: 3 });
+assert.ok(ae1.hit, `方案/完成类产出触发采纳执行（got ${ae1.basis}）`);
+// v13 采纳习惯 → basis 标注采纳习惯
+assert.ok(ae1.basis.includes("采纳习惯"), `采纳习惯体现在 basis（got ${ae1.basis}）`);
+// 批判触发 → 不 hit（'为什么'）
+const ae2 = detectAdoptExec("修复完成，但为什么只修了 2 个？", "", {});
+assert.ok(!ae2.hit, "含批判触发不触发采纳执行");
+// 无关产出 → 不 hit
+const ae3 = detectAdoptExec("今天天气不错，周末出去走走。", "", {});
+assert.ok(!ae3.hit, "无关产出不触发采纳执行");
+// design-philosophy 类型（v12 元层类型细化）
+const mjDP = detectMetaJump("这个抽象模型的分层架构设计，可以证明系统完备性。", "");
+assert.ok(mjDP.some((x) => x.type === "design-philosophy"), `设计/抽象类产出触发 design-philosophy（got ${mjDP.map((x) => x.type).join("|")}）`);
+// 过度批判抑制：短执行/状态更新类产出 → 不触发 method-critique
+const mjShort = detectMetaJump("已推送，进度更新。", "");
+assert.ok(!mjShort.some((x) => x.type === "method-critique"), `短状态更新不触发 method-critique（got ${mjShort.map((x) => x.type).join("|")}）`);
+console.log(`PASS  v12: adoptExec=${ae1.hit}/${!ae2.hit}/${!ae3.hit} 采纳习惯=${ae1.basis.includes("采纳习惯")} designPhilosophy=${mjDP.some((x) => x.type === "design-philosophy")} shortExecSuppress=${!mjShort.some((x) => x.type === "method-critique")}`);
+
+// ---------- 16.7 v13 采纳习惯学习 + 阈值放宽 ----------
+section("16.7 采纳习惯学习 + 阈值放宽（v13）");
+// (a) acceptSeen≥1 且收口类 → 命中（采纳习惯）
+const aeA = detectAdoptExec("修复完成：全部验证通过，清单已落地。", "", { acceptSeen: 1 });
+assert.ok(aeA.hit, `acceptSeen≥1 收口类 → 采纳习惯命中（got ${aeA.basis}）`);
+// (b) producer 侧 markdown 问号（'怎么'叙述）不再阻止（v13 放宽）
+const aeB = detectAdoptExec("完成：修复了 CI 问题，怎么运行的说明在文档里，方案落地完毕。", "", {});
+assert.ok(aeB.hit, `producer 侧'怎么'（markdown 叙述）不阻止采纳执行（got ${aeB.basis}）`);
+// (c) metaCritique 命中 → 不 hit
+const aeC = detectAdoptExec("方案设计：新的分层架构模型。", "", { metaCritique: true });
+assert.ok(!aeC.hit, "metaCritique 命中 → 不触发采纳执行");
+// (d) 上下文用户质问（'吗'）→ 不 hit
+const aeD = detectAdoptExec("修复完成：全部问题已解决。", "用户: 这个真的修复了吗？", {});
+assert.ok(!aeD.hit, "上下文用户质问 → 不触发采纳执行");
+// (e) producer 自问'为什么' → 不 hit（v12 ae2 语义保留）
+const aeE = detectAdoptExec("修复完成，但为什么只修了 2 个？", "", {});
+assert.ok(!aeE.hit, "producer 自问质疑 → 不触发采纳执行");
+console.log(`PASS  v13: adoptExec=${aeA.hit}/${aeB.hit}/${!aeC.hit}/${!aeD.hit}/${!aeE.hit}`);
+
 // ---------- 16. 会话链抽象管线（chainify.js：会话 → 链，逐层抽象） ----------
 section("16. 会话链抽象管线（chainify.js）");
 const {

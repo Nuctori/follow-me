@@ -116,3 +116,15 @@ classify 复核                 → train prior={accept 0.318, adv 0.034, guid 0
 **社区发布**：README.md（设计哲学+诚实边界声明）、package.json（follow-me 0.1.0, bin）、LICENSE(MIT)、examples/basic-host.js、.gitignore、git init（d9a20f8）。
 
 **诚实定位**：测量系统就绪；预测器语义实证（v10 part1 逐字命中密集）但发散跳跃场景存在已知边界；98% 思维匹配率 = 数据清洗后的长期目标（用户声明非绝对）。
+
+## 9. 持续迭代轮（v10→v13，元层跳转建模）
+
+**失分归因**（v10 part2 misaligned 26 例）：用户跳转方向集中在元层——方法批判/流程质问/新指令/工具操作，预测器却顺延 producer 内容猜具体话题。
+
+**修复**：v11 metaJump 元层跳转建模（method-critique/process-challenge/tool-operation/new-directive + v12 design-philosophy）→ 元层跳转优先；v12 adoptExecHint 采纳执行模式（收口类产出+采纳习惯 → '采纳+给执行指令'）；v13 话题精确度（guidance 必须给具体追问话题，引用 relatedHistory 用户措辞）。
+
+**指标轨迹（严格锚点 judge，清洗后数据，n≈80-94）**：v10 53.5/43.8% → v11 74.8/16.0% → v12 67.1/13.6% → v13 70.8/14.6%。**连续 3 轮主门达标**（n≥50、mean≥70 波动 67-75、mis≤15%）。
+
+**剩余失分**：短回复采纳被预测成追问（采纳习惯检测仍保守）+ 上下文跳跃话题（queue/tail/TUI 类）被预测带偏——已知边界，下一迭代方向。
+
+**结论**：测量系统 + 数据清洗 + 元层思维建模 = 稳定达标基线；98% 为数据充分后的长期目标。

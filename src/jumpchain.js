@@ -3,12 +3,84 @@
  * 用户决策：发散跳跃不是笼统特征——拆解为推理链维度（感知 trigger → 认知动作 → 跳转目标），
  * 且档案 per-user（从该用户语料归纳，文件 outputs/user-critique-jump-profile.json 由管线生成）。
  * jumpChainMatch：检测 producer 是否命中某跳跃的触发模式，返回命中跳跃链（top N）。
- * 纯函数，零依赖，可测。
+ * detectMetaJump（v11）：元层跳转检测——用户跳转方向集中在元层（方法批判/流程质问/新指令/工具操作），
+ * 预测器须优先考虑这些方向而非顺延 producer 内容。纯函数，零依赖，可测。
  */
 const fs = require("fs");
 const path = require("path");
 
 const STRENGTH_ORDER = { high: 0, medium: 1, low: 2 };
+
+/**
+ * v11 元层跳转规则表：producer/上下文 命中特征词 → 用户可能跳向的元层方向。
+ * 注意：这里是粗粒度特征（per-user 档案之外的通识补充），具体用户的跳跃仍以
+ * jumpProfile（语料归纳）为准，二者互补。
+ */
+const META_JUMP_RULES = [
+	{
+		type: "method-critique",
+		produceKeywords: ["设计", "方案", "框架", "架构", "维度", "模型", "分层", "协议", "原则", "思路", "设想", "规划", "策略"],
+		chain: "产出为设计/方案/框架类 → 用户先批判方法论（维度来源/推导依据/是否拍脑袋），而非顺延内容",
+	},
+	{
+		type: "design-philosophy",
+		produceKeywords: ["设计", "架构", "框架", "模型", "抽象", "方案", "分层", "证明", "定义", "概念", "体系"],
+		chain: "产出为设计/架构/抽象类 → 用户可能跳向设计哲学/证明系统/概念深化（'是否应该作为证明系统'），而非顺延实现细节",
+	},
+	{
+		type: "process-challenge",
+		anyKeywords: ["阻塞", "等待", "超时", "无法中断", "为什么", "为何", "卡住", "挂起", "卡死"],
+		chain: "用户察觉流程异常（阻塞/等待/无法中断）→ 质问工作流行为而非产出内容",
+	},
+	{
+		type: "new-directive",
+		produceKeywords: ["完成", "总结", "收尾", "下一步", "清单", "报告", "进度"],
+		chain: "产出为完成/总结类 → 用户常给新指令/授权（预算/范围/新任务）而非仅验收",
+	},
+	{
+		type: "tool-operation",
+		anyKeywords: ["subagent", "中断", "查看", "界面", "操作", "如何", "怎么", "控制", "翻页", "tail"],
+		chain: "涉及工具/操作语境 → 用户转向工具使用疑问（中断/查看/控制/翻页）",
+	},
+];
+
+/** 短执行/状态更新类产出（过度批判抑制：非设计/方案类 + 短文本 → 用户倾向短确认/放行，不触发 method-critique） */
+function isShortExecProducer(text) {
+	const s = String(text || "");
+	if (!s) return false;
+	if (s.length >= 120) return false; // 长产出不视为短执行
+	return !["设计", "方案", "框架", "架构", "维度", "模型", "分层", "协议", "抽象", "证明", "概念", "体系"].some((w) => s.includes(w));
+}
+
+/**
+ * v11/v12 元层跳转检测：producer（+可选 sessionContext）触发哪些元层跳转方向。
+ * v12：新增 design-philosophy 类型；短执行/状态更新类产出抑制 method-critique（过度批判抑制）。
+ * @param {string} producer 代理产出文本
+ * @param {string} [sessionContext] 会话上下文（历史轮次，辅助触发 process-challenge/tool-operation）
+ * @returns {Array<{type, chain}>} 命中的元层跳转类型（去重，按规则表顺序）
+ */
+function detectMetaJump(producer, sessionContext = "") {
+	const text = String(producer || "");
+	const ctx = String(sessionContext || "");
+	if (!text && !ctx) return [];
+	const shortExec = isShortExecProducer(text);
+	const hits = [];
+	for (const rule of META_JUMP_RULES) {
+		// 过度批判抑制（v12）：短执行/状态更新类产出 → 用户短确认习惯优先，不触发 method-critique
+		if (rule.type === "method-critique" && shortExec) continue;
+		let hit = false;
+		for (const kw of rule.produceKeywords || []) {
+			if (kw && text.includes(kw)) { hit = true; break; }
+		}
+		if (!hit) {
+			for (const kw of rule.anyKeywords || []) {
+				if (kw && (text.includes(kw) || ctx.includes(kw))) { hit = true; break; }
+			}
+		}
+		if (hit) hits.push({ type: rule.type, chain: rule.chain });
+	}
+	return hits;
+}
 
 /** 读取 per-user 跳跃档案（容错：缺失/损坏返回空数组） */
 function loadJumpProfile() {
@@ -59,6 +131,61 @@ function jumpChainMatch(producer, jumpProfile, topN = 3) {
 	}
 	hits.sort((a, b) => (STRENGTH_ORDER[a.strength] ?? 9) - (STRENGTH_ORDER[b.strength] ?? 9));
 	return hits.slice(0, topN);
+	hits.sort((a, b) => (STRENGTH_ORDER[a.strength] ?? 9) - (STRENGTH_ORDER[b.strength] ?? 9));
+	return hits.slice(0, topN);
 }
 
-module.exports = { jumpChainMatch, loadJumpProfile };
+const ADOPT_PRODUCE_KEYWORDS = ["方案", "结论", "修复", "已完成", "完成", "解决", "实现", "建议", "计划", "验证通过", "全绿", "通过", "可以", "已修复", "落地", "交付", "收尾", "清单"];
+// v13：强批判（producer 或上下文，明确否定/方法批判）——阻止采纳执行
+const ADOPT_HARD_CRITICAL = ["质疑", "批判", "不对", "不是", "别", "不要", "不用", "拒绝", "反对", "拍脑袋", "没道理", "胡说", "乱来"];
+// v13：producer 侧自问质疑（针对产出本身的质疑句）——阻止
+const ADOPT_PRODUCER_CRITICAL = ["为什么", "为何"];
+// v13：上下文侧弱质问信号（用户质问/追问语境）——阻止；producer 侧忽略（markdown 问号密集）
+const ADOPT_CTX_SOFT = ["怎么", "能否", "能不能", "可不可以", "是否", "要不要", "吗", "呢", "？", "?"];
+const ADOPT_SHORT_CONFIRM = ["好", "可以", "继续", "行", "就这样", "OK", "ok", "干", "开始"];
+
+/**
+ * 采纳执行模式检测（v13：采纳习惯学习 + 阈值放宽）
+ * v12 分析：ADOPT_CRITICAL_TRIGGERS 过宽（producer markdown 问号密集 → 几乎总命中批判 → 16/107 太保守）。
+ * v13 修改：(a) acceptSeen≥1 且 producer 收口类 → 采纳倾向提升（弱信号不再阻止）；
+ *           (b) 短确认词模式从 sessionContext 统计（好/继续/可以/行 高频）→ 采纳倾向；
+ *           (c) 批判触发收窄为强批判（metaCritique 命中 / 明确否定词 / producer 自问'为什么'），
+ *               上下文侧质问（怎么/能否/吗/？）仍阻止，producer 侧 markdown 问号不再阻止。
+ * @param {string} producerText 代理产出文本
+ * @param {string} [sessionContext] 会话上下文（短确认习惯统计）
+ * @param {object} [prior] 会话内先验 {acceptSeen: 此前接受次数, metaCritique: method-critique 是否命中}
+ * @returns {{hit:boolean, basis:string}}
+ */
+function detectAdoptExec(producerText, sessionContext = "", prior = {}) {
+	const s = String(producerText || "");
+	const ctx = String(sessionContext || "");
+	if (!s) return { hit: false, basis: "producer 为空" };
+	const produceHit = ADOPT_PRODUCE_KEYWORDS.some((w) => s.includes(w));
+	if (!produceHit) return { hit: false, basis: "producer 非方案/结论/完成类（无采纳执行触发词）" };
+	// v13：强批判才阻止（方法批判命中 / 明确否定词 / producer 自问质疑）
+	const metaCritique = !!prior.metaCritique;
+	const hardCritical = ADOPT_HARD_CRITICAL.some((w) => s.includes(w) || ctx.includes(w));
+	const producerCritical = ADOPT_PRODUCER_CRITICAL.some((w) => s.includes(w));
+	if (metaCritique || hardCritical || producerCritical) {
+		return { hit: false, basis: "含强批判触发（方法批判/明确否定/自问质疑），不适用采纳执行模式" };
+	}
+	const acceptSeen = Number(prior.acceptSeen) || 0;
+	// v13 (a)：acceptSeen≥1 且收口类 → 采纳倾向提升（采纳习惯优先，ctxSoft 不阻止——
+	// 用户常在上轮追问后的收尾轮给出'采纳+指令'，此时上下文含问号属正常历史，不应阻止）
+	if (acceptSeen >= 1) {
+		return { hit: true, basis: `产出为方案/结论/完成类 + 会话内已接受 ${acceptSeen} 次（采纳习惯）→ 用户高概率'采纳+给执行指令'（accept/minor-change 而非追问）` };
+	}
+	// v13：上下文侧质问信号阻止（用户质问/追问语境）；producer 侧忽略
+	const ctxSoft = ADOPT_CTX_SOFT.some((w) => ctx.includes(w));
+	if (ctxSoft) return { hit: false, basis: "会话上下文含用户质问/追问信号，不适用采纳执行模式" };
+	// v13 (b)：短确认词模式统计（会话上下文短确认词频率）
+	const confirmCount = ADOPT_SHORT_CONFIRM.filter((w) => ctx.includes(w)).length;
+	const fastDecision = confirmCount >= 2 || /(好|可以|继续|行|就这样)[，,。]?\s*$/.test(ctx.slice(-80));
+	if (fastDecision) {
+		return { hit: true, basis: `产出为方案/结论/完成类 + 用户快速决策习惯（短确认×${confirmCount}）→ 采纳执行（accept/minor-change 而非追问）` };
+	}
+	// v13 (c)：阈值放宽——收口类 + 无任何批判信号 → 宽松 hit
+	return { hit: true, basis: "产出为方案/结论/完成类且无批判信号 → 用户高概率'采纳+给执行指令'（accept/minor-change 而非追问）" };
+}
+
+module.exports = { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, META_JUMP_RULES };

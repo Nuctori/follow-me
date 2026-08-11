@@ -668,3 +668,43 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 
 - 首次 `npm publish` 前需：填写 package.json `repository.url`、可选 npm 账号与 `npm login`
 - `outputs/`（评测产物）与 `chains/`（会话链缓存）为运行产物，已 .gitignore；README 索引的 `critiques/` 与 `diagnostics/` 保留在 repo（审计记录）
+
+## v11 元层跳转建模（自主迭代轮）
+
+**动机**：v10 part2 misaligned 26 例分析——用户跳转方向集中在元层（方法批判"不能拍脑袋"/流程质问"为什么阻塞等待"/新指令授权"预算更多"/工具操作"怎么中断"），预测器却顺延 producer 内容猜具体 minor 话题。
+
+**改动**：
+
+1. `src/jumpchain.js`：新增 `detectMetaJump(producer, sessionContext)` + `META_JUMP_RULES`（4 类元层跳转：method-critique / process-challenge / new-directive / tool-operation），导出增加 detectMetaJump/META_JUMP_RULES。
+2. `src/backtest.js`：emitPredictInput 每行注入 `metaJump` 字段（98/107 命中，四类型可叠加）；PREDICT_FRAME 追加 v11 三规则——元层跳转优先（metaJump 非空时优先预测元层方向而非顺延内容）、方向优先（无法可靠预测具体话题时预测 guidance 方向，不硬猜 minor）、短接受识别（短确认习惯 → accept 可高于基线）。
+3. `demo.js`：新增 16.5 节元层跳转自检（设计类→method-critique、阻塞语境→process-challenge、完成类→new-directive、无关产出→不触发）。
+
+**验证**：`node --check` 双文件通过；`node demo.js` 全 PASS（含 16.5）；`node run-backtest-real.js --predict` 确认 metaJump 注入（98/107 命中，分布 method-critique 46 / new-directive 37 / tool-operation 60 / process-challenge 48）。
+
+**待办**：重跑 LLM 预测 v11 + judge 评估元层跳转优先是否降低 misaligned（v10 的 26 例）。
+
+## v12 采纳执行模式 + 元层细化（子代理执行）
+
+**动机**：v11 misaligned 15 例分析——①用户常'采纳+给执行指令'（'好，用这个方案，安装插件'/'别偷懒，完整还原 pongo2'），预测却猜追问/批判；②元层跳转类型偏（预测 tool-operation 实际 design-philosophy）；③76fb159c 预测批判实际短接受'好'（过度批判）。
+
+**改动**：
+
+1. `src/jumpchain.js`：META_JUMP_RULES 新增 **design-philosophy** 类型（设计/架构/抽象类产出 → 用户跳向设计哲学/证明系统/概念深化）；`detectMetaJump` 加**过度批判抑制**（isShortExecProducer：短执行/状态更新类产出 → 不触发 method-critique）；新增 **`detectAdoptExec(producer, ctx, prior)`**（采纳执行模式：producer 含方案/结论/修复完成词 + 无批判触发 → 高概率 accept/minor；快速决策画像 acceptSeen≥2 或短确认上下文 → basis 标注）。
+2. `src/backtest.js`：PREDICT_FRAME 恢复 v11 三段（元层跳转优先/方向优先/短接受）+ 追加 v12 三段（采纳执行优先/过度批判抑制/元层类型细化）；emitPredictInput 每行新增 `metaJump`（恢复）与 `adoptExecHint` 字段。
+3. `demo.js`：新增 16.6 节自检（采纳执行 3 场景 + design-philosophy + 短执行抑制），全 PASS。
+
+**验证**：node demo.js 全 PASS（含 16.6）；run-backtest-real.js --predict 107 行：adoptExecHint 16/107、metaJump 99/107、predictFrame 含 v12 规则 107/107。修复过程经历 PREDICT_FRAME 多轮损坏（edit 转义/后台 autofix 回滚），最终以 git HEAD 恢复 + 单行重建完成。
+
+---
+
+## v13 采纳习惯学习 + 话题精确度（自主迭代轮）
+
+**背景**：v12 judge 81 例分析——mis 13.6% 达标但 partially-aligned 44/81 主导（方向对话题偏）；part2 指出 adoptExecHint 16/107 太保守，用户'好，继续'/'列出了全部执行'类采纳+指令场景未识别，仍预测追问。
+
+**改动**：
+
+1. `src/jumpchain.js` `detectAdoptExec` v13：批判触发收窄为强批判（metaCritique 命中 / 明确否定词 / producer 自问'为什么'）；**采纳习惯优先**（acceptSeen≥1 且收口类 → 直接命中，ctxSoft 不阻止——用户常在上轮追问后的收尾轮给'采纳+指令'）；短确认词模式统计（好/继续/可以/行 高频）；阈值放宽（收口类 + 无批判 → 宽松 hit）。
+2. `src/backtest.js` PREDICT_FRAME 追加**话题精确度规则（v13）**：guidance 预测必须给具体追问话题（引用 relatedHistory 用户实际措辞模式）；禁止泛泛'会追问细节'；采纳执行模式预测具体执行指令方向；信息不足宁 guidance 方向不硬编话题。emitPredictInput 传 `metaCritique` 给 detectAdoptExec；runBacktest 返回新增 `adoptExecCount/adoptExecTotal` 统计。
+3. `demo.js` 新增 16.7 节自检（5 场景：采纳习惯/放宽/方法批判门控/上下文质问/自问质疑），v12 的 ae1 断言适配（basis 从'快速决策'改'采纳习惯'），全 PASS。
+
+**验证**：node demo.js 全 PASS；--predict 107 行 adoptExecCount 18/107（收口类场景真实触发比例，受控不误报）；node --check 语法通过（PREDICT_FRAME 重建过程中 LSP 误报 89 条，实际 exit 0）。

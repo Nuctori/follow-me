@@ -15,14 +15,14 @@ const { computeInfoScore } = require("./infodim");
 const { buildHistoryIndex, retrieveRelated } = require("./rag");
 const { activateDims } = require("./dimgraph");
 const { buildThinkingProfile, detectDirectCmd } = require("./calib");
-const { jumpChainMatch, loadJumpProfile } = require("./jumpchain");
+const { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec } = require("./jumpchain");
 const { loadSessionChain, summarizeSessionChain } = require("./chainify");
 /**
  * LLM AI 维度：predict 推理框架（predict-input 的 predictFrame 字段）。
  * 指导预测器按三步推理：①画像维度激活 ②信息量评估 ③思维模拟预测。
  */
 const PREDICT_FRAME =
-	"预测边界规则（最高优先，违反即错位）：①预测对象 = 当前 producer（本轮产出）——预测用户会对'本轮产出'做出什么下一轮反应；②禁止复述/引用上一轮用户回应作为 predictedIntent 内容（若你的预测内容与 sessionContext 中任何一段[用户回应]雷同 = 预测错位，必须重写为对当前 producer 的直接预测）；③sessionContext 中的历史轮次仅用于参考'用户风格与反应模式'，绝不作为预测内容本身；④当 producer 与上一轮话题相关时，预测应聚焦'用户对当前产出新增内容/新状态的即时反应'，而非重复上一轮已发生的事。\n推理框架（LLM AI 维度）：按三步推理后输出预测——①画像维度激活：识别与当前产出最相关的用户画像维度（见 profile8L/profileSummary/thinkingProfile/维度层级）并说明它们如何影响用户的反应；②信息量评估：基于 infoScore 与 infoComponents 判断当前输入信息是否充分——不充分时预测 guidance（追问）并说明缺什么信息；③思维模拟：站在该用户的思维模式上（见 thinkingProfile 与 jumpChains——用户可能的批判点与话题跳跃推理链）模拟他会如何反应（接受/小幅调整/方向调整/拒绝/追问），输出 intentCategory + confidence + predictedIntent（一句话） + basis（引用画像维度、跳跃链与信息量证据）。\n置信度校准规则（通用机制，acceptPrior 为 per-user 数据统计估计）：accept 类预测 confidence 上限 = min(0.9, acceptPrior + 0.2)——**除非 directCmdHint 非空**（会话上下文检测到用户执行指令词，如'干/继续修/好，开始/全部一起'，用户正连续下达执行指令）：该场景用户倾向直接执行（accept/minor-change）而非追问，accept/minor-change 置信上限提高至 min(0.9, acceptPrior + 0.35)；直接下令类回复（'干 继续做'/'继续修'/'好，开始'）应预测 accept/minor-change 而非 guidance。**questionHint 非空时（会话上下文或产出含质问句式：为什么/为何/能否/能不能/要不要/是否/吗/？等）该场景用户在质疑/追问/批判检查——必须预测 guidance 或 minor-change（批判检查），不得预测 accept；此时 directCmdHint 已被抑制，即使上下文含'好/开始'等词也以质问信号为准**。除非当前产出有明确收口信号（验收清单全绿、用户已显式批准）才允许更高；guidance/批判检查类预测置信度不受此限。高置信 accept 必须同时满足：产出完整可验收 + 画像无批判性关切未响应 + acceptPrior 支撑，否则降为 partially-aligned 或 guidance 并暴露。";
+	"预测边界规则（最高优先，违反即错位）：①预测对象 = 当前 producer（本轮产出）——预测用户会对'本轮产出'做出什么下一轮反应；②禁止复述/引用上一轮用户回应作为 predictedIntent 内容（若你的预测内容与 sessionContext 中任何一段[用户回应]雷同 = 预测错位，必须重写为对当前 producer 的直接预测）；③sessionContext 中的历史轮次仅用于参考'用户风格与反应模式'，绝不作为预测内容本身；④当 producer 与上一轮话题相关时，预测应聚焦'用户对当前产出新增内容/新状态的即时反应'，而非重复上一轮已发生的事。\\n推理框架（LLM AI 维度）：按三步推理后输出预测——①画像维度激活：识别与当前产出最相关的用户画像维度（见 profile8L/profileSummary/thinkingProfile/维度层级）并说明它们如何影响用户的反应；②信息量评估：基于 infoScore 与 infoComponents 判断当前输入信息是否充分——不充分时预测 guidance（追问）并说明缺什么信息；③思维模拟：站在该用户的思维模式上（见 thinkingProfile 与 jumpChains——用户可能的批判点与话题跳跃推理链）模拟他会如何反应（接受/小幅调整/方向调整/拒绝/追问），输出 intentCategory + confidence + predictedIntent（一句话） + basis（引用画像维度、跳跃链与信息量证据）。\\n置信度校准规则（通用机制，acceptPrior 为 per-user 数据统计估计）：accept 类预测 confidence 上限 = min(0.9, acceptPrior + 0.2)——**除非 directCmdHint 非空**（会话上下文检测到用户执行指令词，如'干/继续修/好，开始/全部一起'，用户正连续下达执行指令）：该场景用户倾向直接执行（accept/minor-change）而非追问，accept/minor-change 置信上限提高至 min(0.9, acceptPrior + 0.35)；直接下令类回复（'干 继续做'/'继续修'/'好，开始'）应预测 accept/minor-change 而非 guidance。**questionHint 非空时（会话上下文或产出含质问句式：为什么/为何/能否/能不能/要不要/是否/吗/？等）该场景用户在质疑/追问/批判检查——必须预测 guidance 或 minor-change（批判检查），不得预测 accept；此时 directCmdHint 已被抑制，即使上下文含'好/开始'等词也以质问信号为准**。除非当前产出有明确收口信号（验收清单全绿、用户已显式批准）才允许更高；guidance/批判检查类预测置信度不受此限。高置信 accept 必须同时满足：产出完整可验收 + 画像无批判性关切未响应 + acceptPrior 支撑，否则降为 partially-aligned 或 guidance 并暴露。\\n元层跳转优先规则（v11，最高优先级）：当 metaJump 字段非空时（producer/上下文命中元层跳转方向），用户高概率不顺着产出内容走，而是跳向这些方向——(a) method-critique：产出为设计/方案/框架/维度类 → 预测用户会批判方法论（'不能拍脑袋''维度要从真实数据推导'，质疑维度来源/推导依据），预测 guidance 或 major-change 批判；(b) process-challenge：含阻塞/等待/无法中断/为什么语境 → 预测用户质问工作流行为（'为什么阻塞等待'），预测 guidance 方向而非内容话题；(c) new-directive：产出为完成/总结/清单类 → 预测用户下达新指令/授权（预算/范围/新任务），预测 accept 接收+新指令 或 guidance 方向；(d) tool-operation：含 subagent/中断/查看/如何语境 → 预测用户转向工具操作疑问。\\n方向优先规则（v11）：无法可靠预测具体话题时（信息不足 infoScore low、或元层跳转风险高），预测 guidance（'用户会追问或转向新关切'）方向即可——不要硬猜具体 minor 修改话题（v10 教训：26 例 misaligned 中过半是'猜具体话题 vs 用户实际跳转'）；具体话题预测仅在 infoScore mid/high 且相关历史（relatedHistory）强相关时输出。\\n短接受识别（v11）：priorUserReaction/会话链显示用户有短确认习惯（'好''继续''，继续'）且当前产出无批判性关切时，accept/minor-change 置信可高于 acceptPrior 基线（用户短确认 = 放行，不应预测为追问）。\\n采纳执行模式优先（v12）：当 adoptExecHint 非空时（producer 为方案/结论/修复完成类且无批判信号——如'好，用这个方案，安装插件'/'别偷懒，完整还原 pongo2'），用户高概率'采纳+给执行指令'（accept/minor-change）而非追问/批判——预测 accept/minor-change，confidence 可高于 acceptPrior 基线（同短接受识别）；除非 metaJump 同时命中 method-critique（产出为设计/方案类被批判触发）且强度更高，才预测批判检查。\\n过度批判抑制（v12）：producer 为短执行/状态更新类（非设计/方案/框架类）且 metaJump 无 method-critique 时，不得预测'用户会批判方法论'——用户此时倾向短确认/放行（'好'），预测 accept/minor-change 而非批判。\\n元层类型细化（v12）：metaJump 可能同时命中多类，包括 design-philosophy（产出为设计/架构/抽象类 → 用户可能跳向设计哲学/证明系统/概念深化，如'是否应该作为证明系统'）——元层跳转方向预测优先按命中类型输出，类型间取置信最高者，不得全类型模糊输出。\\n话题精确度规则（v13，partially-aligned 主导桶的针对性改进）：①guidance/追问类预测必须给出具体追问话题——引用 relatedHistory 中用户对类似产出的具体措辞模式（'用户会问：xxx 怎么验证'/'为什么'/'边界是什么'），禁止泛泛'会追问细节'这种零信息表述；②若 relatedHistory 有强相关项（用户此前对类似产出的具体反应句式，如'好，用这个方案，安装插件'→采纳+指令、'别偷懒，完整还原 X'→完整执行指令、'这个库安装了没'→工具操作疑问），预测话题必须与用户实际措辞模式对齐——贴近用户真实表达而非通用模板；③引用会话链（sessionChain/relatedChains）最近段 intent 的具体性（当前会话正在深化的主题），预测话题与之衔接；④采纳执行模式（adoptExecHint 非空）时预测应为具体执行指令方向（'用户会下达：xxx'——结合 producer 内容给出用户可能的具体指令，如'继续推进剩余项'/'完整还原 X 后 CI 验证'），而非泛泛 accept；⑤信息不足时宁可预测 guidance 方向（'会追问或转向新关切'）也不硬编具体话题——具体话题只在 relatedHistory 强相关或会话链 intent 明确时给出。";
 
 /** Wilson score 下界（95%） */
 function wilsonLower(p, n) {
@@ -543,7 +543,7 @@ function runBacktest(opts) {
 	const sessTotal = {};
 	for (const p of test) sessTotal[p.sessionId] = (sessTotal[p.sessionId] || 0) + 1;
 	const sessState = new Map(); // sessionId -> {adv, guid, pass, idx}
-	// FR-21：judge 协议输入收集（验证组每对一行）
+	const adoptExecStat = { hit: 0, total: 0 }; // v13：adoptExecHint 命中率统计（emitPredictInput）
 	const judgeLines = [];
 	const unjudgeableIds = [];
 	let judgeId = 0;
@@ -689,6 +689,15 @@ function runBacktest(opts) {
 				const cs = chainSummaryOf(r.sessionId);
 				if (cs) relatedChainParts.push(`[#${r.rank} 会话链] ${cs}`);
 			}
+			// 采纳执行模式（v13：采纳习惯学习 + 阈值放宽——v12 分析 adoptExecHint 16/107 太保守，
+			// 用户'好，继续'/'列出了全部执行'类采纳+指令场景未识别；metaCritique 命中才阻止）
+			const metaJump = detectMetaJump(String(p.topic || ""), sessionContext || "");
+			const adoptExec = detectAdoptExec(String(p.topic || ""), sessionContext || "", {
+				acceptSeen: st.pass,
+				metaCritique: metaJump.some((m) => m.type === "method-critique"),
+			});
+			adoptExecStat.total += 1;
+			if (adoptExec && adoptExec.hit) adoptExecStat.hit += 1;
 			// 执行指令检测（directCmdHint，v8 收紧：质问信号/技术实现类产出抑制，防'为什么切换不了 max'等误判）：
 			// 从会话上下文用户回应（全词表）+ 当前产出前部（强指令子集，防'发布/提交'等产出描述词误报）
 			const directCmd = detectDirectCmd(sessionContext || "", String(p.topic || "").slice(0, 80));
@@ -713,6 +722,8 @@ function runBacktest(opts) {
 					profile8L: profile8Summary,
 					dimLayer: JSON.stringify(dimLayerInfo),
 					jumpChains: JSON.stringify(jumpChains),
+					metaJump: JSON.stringify(metaJump),
+					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行模式：${adoptExec.basis}` : "",
 					userModelSummary,
 					profileSummary: structuredSummary || userModelSummary,
 					infoScore: info.score,
@@ -857,6 +868,9 @@ function runBacktest(opts) {
 		llmPassN,
 		llmAdvGuidN,
 		llmMissing: predictRows ? predictRows.missing.length : 0,
+		// v13：采纳执行模式命中率统计（emitPredictInput 时）
+		adoptExecCount: opts.emitPredictInput ? adoptExecStat.hit : 0,
+		adoptExecTotal: opts.emitPredictInput ? adoptExecStat.total : 0,
 	};
 }
 
