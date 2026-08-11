@@ -102,3 +102,17 @@ classify 复核                 → train prior={accept 0.318, adv 0.034, guid 0
 **诚实定位**：方向可靠（misaligned 全部是方向性错误如'发错项目了'——预测器无从知晓）；主要失分 = 追问具体话题对象不精确 + 未预测的新优先级跳跃（信息缺失，暴露兜底的用武之地）。距用户'98% 思维匹配率'上限仍有差距，路径：会话级引用增强 / 暴露机制兜底 / 评判协议修复（judge-input-v2 构造丢失 reply 字段，已定位）。
 
 **预算**：6 小时总预算已用尽，本轮为最后迭代。
+
+## 8. 自主迭代轮（睡觉期间，R1 dag + 后续）
+
+**数据清洗（GIGO）**：清洗管线上线——524 配对 → 514 clean（98.1%，排除 steering 10）；judge-input 单模板占位污染修复（predictedIntent 按 id 从 predict-output 合并，缺失标 MISSING_PREDICTION）；画像/链/统计基于清洗后数据重建。
+
+**预测边界修复**：sessionContext 加边界标注，禁止复述上一轮用户回应（v10 part1 大量与真实后续逐字对齐）。
+
+**指标（严格锚点 judge，跨轮不可直接比）**：v9 48.7/40.4% → v10 53.5/43.8%（n=80）。part2 主要失分 = 用户发散硬转向（/goal 自主迭代 vs 追问评分权重）——已知边界，跳跃链建模为后续迭代方向。
+
+**生产就绪**：Q-06a/Q-07/Q-12/Q-14 修复 + scripts/simulate-host.js 在线路径冒烟全 PASS（意图声明→预测→暴露→选择→更新→验收→三口径指标→fail-closed）。
+
+**社区发布**：README.md（设计哲学+诚实边界声明）、package.json（follow-me 0.1.0, bin）、LICENSE(MIT)、examples/basic-host.js、.gitignore、git init（d9a20f8）。
+
+**诚实定位**：测量系统就绪；预测器语义实证（v10 part1 逐字命中密集）但发散跳跃场景存在已知边界；98% 思维匹配率 = 数据清洗后的长期目标（用户声明非绝对）。
