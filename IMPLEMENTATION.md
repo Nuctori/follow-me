@@ -642,3 +642,29 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 
 - `node demo.js`：新增"生产就绪补全"自检节（Q-06a/Q-07/Q-12/Q-14 + 在线循环断言），全 PASS
 - `node scripts/simulate-host.js`：15/15 PASS（确定性 id 实测 `p-1750000000000-7en9m1` 两次一致）
+
+---
+
+## 社区发布准备（v0.1 发布包）
+
+### 发布资产清单
+
+| 资产 | 内容 |
+| --- | --- |
+| `README.md` | 社区发布级：定位/设计哲学/缺口回路/快速开始/架构模块表/文档索引/诚实边界声明 |
+| `package.json` | name=follow-me, version=0.1.0, main=src/index.js, bin=follow-me, engines=node>=18, files=[src,bin,README,LICENSE,examples] |
+| `bin/follow-me.js` | CLI 入口（demo/backtest/init/帮助） |
+| `LICENSE` | MIT |
+| `examples/basic-host.js` | 最小宿主集成示例（4 事件全链路，已实测运行） |
+| `.gitignore` | node_modules/.pi/.pi-subagents/outputs/chains/nul/缓存/数据 |
+
+### 验证
+
+- `node examples/basic-host.js`：4 事件全链路 PASS（意图声明→预测+暴露→缺口记录→验收审计→三口径指标）
+- `node -e require('./package.json')`：JSON 合法，bin 指向存在
+- `git init` + 2 commits（`aaac0fd` v0.1 主体 + `123fd09` 排除运行时）：62 文件 tracked，无 .pi/.outputs/chains 泄漏
+
+### 发布注意事项
+
+- 首次 `npm publish` 前需：填写 package.json `repository.url`、可选 npm 账号与 `npm login`
+- `outputs/`（评测产物）与 `chains/`（会话链缓存）为运行产物，已 .gitignore；README 索引的 `critiques/` 与 `diagnostics/` 保留在 repo（审计记录）
