@@ -317,9 +317,18 @@ function buildProfile(sessionsDir, opts = {}) {
 		critiqueFile: opts.critiqueFile || null,
 		nb: result.nb || null,
 		eigTable: result.eigTable || null,
-		// 预测器可消费的最小 store 形态（activeTaste/evidenceCount）
+		// review M2：合成 store 的 activeTaste 与 IntentStore 同语义——过滤 nEvidence≥2（C-10），
+		// 避免单证据高值条目被关键词路径误作 basis 命中
 		_store: taste
-			? { activeTaste: () => taste, evidenceCount: () => totalEvidence }
+			? {
+					activeTaste: () => {
+						const out = {};
+						for (const [k, e] of Object.entries(taste))
+							if (e.nEvidence >= 2) out[k] = e;
+						return out;
+					},
+					evidenceCount: () => totalEvidence,
+				}
 			: null,
 	};
 	// 清洗统计（GIGO）

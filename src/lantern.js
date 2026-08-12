@@ -10,6 +10,7 @@ const fs = require("fs");
 const { IntentStore } = require("./store");
 const { predict } = require("./predictor");
 const { GapDetector } = require("./gapdetect");
+const { LABEL_TO_BUCKET } = require("./classifier"); // review L2：标签合法集
 const { Autonomy, LEVELS } = require("./autonomy");
 const {
 	intentDeclaration,
@@ -36,7 +37,7 @@ class Lantern {
 		this.cursor = null;
 		this.nb = this.store.classifier(); // F-2：生产预测加载持久化分类器（回测学到的参数）
 		this._pendingExposures = new Set(); // FR-15：未回收的暴露缺口（Q-02 守卫）
-		this.exposureFloor = opts.exposureFloor || 3; // 自主度升档的暴露数下限（FR-07 fail-closed）
+		this.exposureFloor = opts.exposureFloor ?? 3; // 自主度升档的暴露数下限（FR-07 fail-closed）；review L3：显式 0 不被吞
 		this.taskGapRates = []; // v28 回路闭合：任务缺口率序列（收敛曲线 + 自主度自动调节）
 	}
 
@@ -147,6 +148,7 @@ class Lantern {
 		if (prediction && prediction.id)
 			this._pendingExposures.delete(prediction.id);
 		if (gap.type === "mismatch" || gap.type === "match") {
+			const now = ev.ts || Date.now();
 			const slug =
 				String(prediction.topic || "")
 					.replace(/[^\w\u4e00-\u9fa5]/g, "")
@@ -155,26 +157,35 @@ class Lantern {
 				Array.isArray(prediction.basisKeys) && prediction.basisKeys.length > 0
 					? prediction.basisKeys
 					: [`taste.topic.${slug}`];
+			// review M1：quote 带交付 id（Q-12 确定性：同输入同 ts 同 id）——
+			// 每次新交付 = 独立证据（C-10 可达），事件重放幂等（FR-08 保持）；
+			// 无 id 时回退用事件 ts（重放同 ts 仍幂等）
+			const evKey = (prediction && prediction.id) || now;
 			for (const k of bases.slice(0, 5)) {
-				this.ingest({
-					type: "inferred",
-					layer: "L0",
-					key: k,
-					value: gap.type === "match" ? 0.8 : 0.2,
-					confidence: 0.5,
-					evidence: [
-						{ type: "inferred", quote: `${gap.type}:${label}`, at: "choice" },
-					],
-					ts: ev.ts || Date.now(),
-				});
-			}
-			// 分类器回流：用户选择即新训练信号（unobservable 不参与分类器训练）
-			if (label && label !== "missing-info")
-				this.store.appendChoicePair(
-					prediction.topic,
-					label,
-					ev.ts || Date.now(),
+				this.store.applySignal(
+					{
+						type: "inferred",
+						layer: "L0",
+						key: k,
+						value: gap.type === "match" ? 0.8 : 0.2,
+						confidence: 0.5,
+						evidence: [
+							{
+								type: "inferred",
+								quote: `${gap.type}:${label}#${evKey}`,
+								at: "choice",
+							},
+						],
+						ts: now,
+					},
+					now,
 				);
+			}
+			this.store.commit(now); // review L1：5 次全量 fsync 合并为 1 次
+			// 分类器回流：用户选择即新训练信号（unobservable 不参与分类器训练；
+			// review L2：标签须 ∈ 合法集，非法标签不入训练对）
+			if (label && LABEL_TO_BUCKET[label] && label !== "missing-info")
+				this.store.appendChoicePair(prediction.topic, label, now);
 		}
 		return gap;
 	}
@@ -212,7 +223,7 @@ class Lantern {
 			this.taskGapRates.push(tr.rate);
 			if (this.taskGapRates.length > 50) this.taskGapRates.shift();
 		}
-		const auto = this._maybeAdjustAutonomy();
+		const auto = this._maybeAdjustAutonomy(ev.ts || Date.now());
 		const checklist = acceptanceChecklist({
 			items: ev.acceptanceItems || [],
 			adversarialPoints: ev.adversarialPoints || [
@@ -234,7 +245,7 @@ class Lantern {
 	 * 自主度自动调节（v28：接通 FR-12 滞回规则——连续 3 任务缺口率 <0.2 升档，1 任务 >0.4 降档）。
 	 * fail-closed 守卫：暴露数 < exposureFloor 不升档；复位到 0 后不自动爬升（用户手动重新授权）。
 	 */
-	_maybeAdjustAutonomy() {
+	_maybeAdjustAutonomy(now = Date.now()) {
 		const r = this.gaps.rates();
 		const exposure = r.exposureTotal + r.probeTotal;
 		const move = Autonomy.decideMove(
@@ -254,9 +265,21 @@ class Lantern {
 			move === "up"
 				? Math.min(idx + 1, LEVELS.length - 1)
 				: Math.max(idx - 1, 0);
-		const to = Math.min(LEVELS[target].level, this.autonomy.max);
+		// review M2：setAutonomyMax 可为非 LEVEL 值（如 0.5）——钳到 ≤max 的最近合法档；
+		// 无合法档则保持不动（fail-closed），不再抛异常打断 deliverable-done
+		const reachable = LEVELS.filter((l) => l.level <= this.autonomy.max);
+		if (reachable.length === 0)
+			return {
+				move: "hold",
+				reason: "max-below-floor",
+				autonomy: this.autonomy.label(),
+			};
+		const to = Math.min(
+			LEVELS[target].level,
+			reachable[reachable.length - 1].level,
+		);
 		const from = this.autonomy.current;
-		this.autonomy.set(to, `auto:${move}`, Date.now());
+		this.autonomy.set(to, `auto:${move}`, now);
 		return { move, from, to, autonomy: this.autonomy.label() };
 	}
 

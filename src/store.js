@@ -31,11 +31,16 @@ class IntentStore {
 
   load() {
     if (this.data) return this.data;
+    let parsed = null;
     if (fs.existsSync(this.modelFile)) {
-      const raw = fs.readFileSync(this.modelFile, 'utf8');
-      this.data = JSON.parse(raw);
-      this._mtime = fs.statSync(this.modelFile).mtimeMs;
-    } else {
+      try {
+        parsed = JSON.parse(fs.readFileSync(this.modelFile, 'utf8'));
+      } catch (err) {
+        parsed = null; // 损坏模型文件：按全新启动（下次 commit 原子覆盖），不崩宿主
+      }
+      if (parsed) this._mtime = fs.statSync(this.modelFile).mtimeMs;
+    }
+    if (!parsed) {
       this.data = {
         version: 2,
         facts: {},   // 事实层：永不重建（FR-19）
@@ -44,6 +49,8 @@ class IntentStore {
         recentPairs: [], // v28 回路闭合：用户选择回流累积的 (topic,label) 配对（无参 retrainClassifier 数据源）
         meta: { updatedAt: 0, evidenceCount: 0, rebuildCount: 0 },
       };
+    } else {
+      this.data = parsed;
     }
     return this.data;
   }
@@ -178,6 +185,7 @@ class IntentStore {
     if (!Array.isArray(d.recentPairs)) d.recentPairs = [];
     d.recentPairs.push({ topic: String(topic || '').slice(0, 400), label, ts });
     if (d.recentPairs.length > 2000) d.recentPairs.shift();
+    this.commit(ts); // review M1：立即落盘——回流配对不随宿主退出静默丢失
     return this;
   }
 }
