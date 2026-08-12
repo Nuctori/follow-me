@@ -1164,6 +1164,30 @@ for (const banned of ["采纳执行模式优先（v12", "过度批判抑制（v1
 	assert.ok(!frame.includes(banned), `PREDICT_FRAME 不含 ${banned}`);
 }
 console.log("PASS  v11 回退: 元层跳转/方向优先/短接受/边界纪律保留，v12-v15 强制规则全部移除");
+// ---------- v21 档案平衡三重门自检 ----------
+section("v21 档案平衡三重门（PREDICT_FRAME + 档案 strength）");
+assert.ok(frame.includes("三重门"), "PREDICT_FRAME 含三重门规则");
+assert.ok(frame.includes("仅作背景参考"), "接受/委托条目仅作背景参考");
+assert.ok(frame.includes("强收口"), "三重门①强收口");
+assert.ok(frame.includes("无批判"), "三重门②无批判");
+assert.ok(frame.includes("非问题语境"), "三重门③非问题语境");
+const p8 = require("./outputs/user-8layer-profile.json");
+function itemsOf(layer) {
+	let items = p8.layers[layer];
+	if (items && !Array.isArray(items)) items = Object.values(items).find((v) => Array.isArray(v)) || [];
+	return items || [];
+}
+const demoted = ["长程自主委托", "睡觉前长程委托声明"];
+for (const name of demoted) {
+	const found = Object.keys(p8.layers).some((L) => itemsOf(L).some((it) => it.name === name && it.strength === "中"));
+	assert.ok(found, `接受/委托条目 ${name} 已降级为中`);
+}
+const promoted = ["数学层证明系统审计", "维度从数据推导", "发散跳跃可拆解为推理链", "评分校准先于训练"];
+for (const name of promoted) {
+	const found = Object.keys(p8.layers).some((L) => itemsOf(L).some((it) => it.name === name && it.strength === "高"));
+	assert.ok(found, `新知识条目 ${name} 保持/升级为高`);
+}
+console.log("PASS  v21 档案平衡: 三重门规则在帧内，接受/委托降级，新知识升级");
 // ---------- 16. 会话链抽象管线（chainify.js：会话 → 链，逐层抽象） ----------
 section("16. 会话链抽象管线（chainify.js）");
 const {
