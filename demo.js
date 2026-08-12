@@ -1710,4 +1710,44 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	console.log("PASS  v24: train-only 画像 — cutoffTs 过滤验证段配对，provenance 诚实标注");
 }
 
+// ---- anchors-v2：judge 协议重构（8 锚点 + verdict 硬化，双评 κ=-0.01 修复）----
+{
+	const {
+		ANCHORS,
+		verdictFromMatchScore,
+		CALIBRATION_SAMPLES,
+		judgeAnchorPrompt,
+		calibrationPrompt,
+	} = require("./src/judge-anchors");
+	// 锚点 8 个齐全
+	assert.ok(ANCHORS.length === 8, `8 锚点齐全（got ${ANCHORS.length}）`);
+	const ids = ANCHORS.map((a) => a.id);
+	assert.ok(
+		["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"].every((x) => ids.includes(x)),
+		`锚点覆盖 A1-A8（got ${ids.join(",")}）`,
+	);
+	// 锚点分数阶梯正确
+	const scores = Object.fromEntries(ANCHORS.map((a) => [a.id, a.score]));
+	assert.ok(scores.A1 === 85 && scores.A6 === 80 && scores.A3 === 38, `关键锚点分数（A1=85 A6=80 A3=38）`);
+	assert.ok(scores.A7 === 45 && scores.A5 === 55 && scores.A4 === 70 && scores.A8 === 75, `新增锚点分数（A7=45 A5=55 A4=70 A8=75）`);
+	// verdict 硬化：matchScore 机械映射
+	assert.ok(verdictFromMatchScore(85) === "consistent", `verdict 硬化：85→consistent`);
+	assert.ok(verdictFromMatchScore(80) === "partially-aligned", `verdict 硬化：80→partially-aligned（>80 才 consistent）`);
+	assert.ok(verdictFromMatchScore(62) === "partially-aligned", `verdict 硬化：62→partially-aligned`);
+	assert.ok(verdictFromMatchScore(50) === "partially-aligned", `verdict 硬化：50→partially-aligned（含 50）`);
+	assert.ok(verdictFromMatchScore(49) === "misaligned", `verdict 硬化：49→misaligned`);
+	assert.ok(verdictFromMatchScore(38) === "misaligned", `verdict 硬化：38→misaligned`);
+	assert.ok(verdictFromMatchScore(70, { underSpecified: true }) === "under-specified", `under-specified 标注透传`);
+	// 校准样本 3 个齐全且标准答案与锚点尺度一致
+	assert.ok(CALIBRATION_SAMPLES.length === 3, `3 校准样本（got ${CALIBRATION_SAMPLES.length}）`);
+	const c = Object.fromEntries(CALIBRATION_SAMPLES.map((x) => [x.id, x.answer.matchScore]));
+	assert.ok(c.C1 === 80 && c.C2 === 62 && c.C3 === 38, `校准标准答案（C1=80 C2=62 C3=38）`);
+	// prompt 注入段含锚点与校准
+	const p = judgeAnchorPrompt();
+	const cal = calibrationPrompt();
+	assert.ok(p.includes("A8"), "judgeAnchorPrompt 含 8 锚点");
+	assert.ok(cal.includes("C3") && cal.includes("标准答案"), "calibrationPrompt 含 3 校准样本与标准答案");
+	console.log("PASS  anchors-v2: 8 锚点 + verdict 硬化映射 + 3 校准样本 + prompt 注入");
+}
+
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

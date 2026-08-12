@@ -916,3 +916,30 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 
 - `node demo.js` 全 PASS（新增 2 节：冒烟测试反馈检测 + train-only 画像 cutoffTs 过滤/provenance）。
 - `node run-backtest-real.js --predict`：train-only 画像（807/1010）+ smokeTestHint 40/107 + 行大小 4.2KB（防中断）。
+
+---
+
+## judge 协议重构（anchors-v2：8 锚点 + verdict 硬化 + 校准轮）
+
+### 背景：双评 κ=-0.01 测量系统失效
+
+- anchors-v1（3 锚点）双评实测：n=20，一致 11/20（45% 跨档位分歧），κ=-0.01。
+- 分歧 9 例全部跨档位（misaligned vs partially-aligned、consistent vs partially），如：
+  - `ab325335`：预测质问阻塞流程 vs 实际"继续，发布了喊我"——J1 mis(48) vs J2 partial(62)
+  - `53996f04`：预测验收 E2E vs 实际"库安装了吗"——J1 mis(38) vs J2 partial(52)
+  - `1e9d535e`：预测批判检查+候选"或短指令继续" vs 实际"继续重构 InitDeity"——J1 partial(60) vs J2 consistent(85)
+- 分歧根因：(a) A2/A3 边界判定不一致（"预测核心关切未发生"算方向错 A3 还是部分命中 A2）；(b) 候选式预测命中档位分歧；(c) followupScore 经三维公式影响 verdict 档位。
+- 结论：anchors-v1 下所有 judge 指标（68.1/65.5/6.7%/8.6%）不可全信。
+
+### 重构内容（anchors-v2）
+
+1. **8 锚点**（src/judge-anchors.js）：A1 逐字=85 / A2 方向对话题偏=62 / A3 方向错=38 / **A4 冒烟测试反馈=70** / **A5 信息缺失=55** / **A6 短接受=80** / **A7 长指令=45** / **A8 元层质问=75**。新增锚点基于真实分歧案例构造（A4/A5/A7/A8 覆盖 v24 冒烟测试建模、信息缺失、长指令、元层质问等高频模式）。
+2. **verdict 硬化**（verdictFromMatchScore）：judge 只评三维子分（matchScore/followupScore/answerExpectationScore），verdict 由 matchScore 机械映射（>80→consistent、50-80→partially、<50→misaligned）——消除 judge 对档位的自由裁量；under-specified 仅当预测明确声明"信息不足"且用户追问时标注。
+3. **校准轮协议**（CALIBRATION_SAMPLES + calibrationPrompt）：正式评判前 judge 先对 3 个校准样本试评（C1 短接受=80 / C2 方向对话题偏=62 / C3 方向错=38，含标准答案），偏差超 10 分按标准答案校准后再评正式样本。
+4. **docs/judge-template.md** 全面更新（8 锚点 + verdict 硬化 + 校准段 + 分歧判例指引）。
+5. **demo.js 自检**：锚点 8 个齐全、verdict 映射单测（85/80/62/50/49/38 + under-specified）、校准样本标准答案、prompt 注入段完整性。
+
+### 验证
+
+- `node demo.js` 全 PASS（新增 anchors-v2 自检节）。
+- 待验证：重跑双评 κ（anchors-v2 目标 κ≥0.6——verdict 硬化后 judge 不再裁量档位，预期一致性显著提升）。
