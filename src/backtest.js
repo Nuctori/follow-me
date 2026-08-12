@@ -16,6 +16,7 @@ const { buildHistoryIndex, retrieveRelated } = require("./rag");
 const { activateDims } = require("./dimgraph");
 const { buildThinkingProfile, detectDirectCmd } = require("./calib");
 const { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS } = require("./jumpchain");
+const { detectBehaviorSwitch } = require("./switchdetect");
 const { matchPhrases } = require("./phrases");
 const { loadSessionChain, summarizeSessionChain } = require("./chainify");
 /**
@@ -27,7 +28,8 @@ const PREDICT_FRAME = `预测边界规则（最高优先，违反即错位）：
 置信度校准规则（通用机制，acceptPrior 为 per-user 数据统计估计）：accept 类预测 confidence 上限 = min(0.9, acceptPrior + 0.2)——除非 directCmdHint 非空（会话上下文检测到用户执行指令词，如'干/继续修/好，开始/全部一起'，用户正连续下达执行指令）：该场景用户倾向直接执行（accept/minor-change）而非追问，accept/minor-change 置信上限提高至 min(0.9, acceptPrior + 0.35)；直接下令类回复（'干 继续做'/'继续修'/'好，开始'）应预测 accept/minor-change 而非 guidance。questionHint 非空时（会话上下文或产出含质问句式：为什么/为何/能否/能不能/要不要/是否/吗/？等）该场景用户在质疑/追问/批判检查——必须预测 guidance 或 minor-change（批判检查），不得预测 accept；此时 directCmdHint 已被抑制，即使上下文含'好/开始'等词也以质问信号为准。除非当前产出有明确收口信号（验收清单全绿、用户已显式批准）才允许更高；guidance/批判检查类预测置信度不受此限。高置信 accept 必须同时满足：产出完整可验收 + 画像无批判性关切未响应 + acceptPrior 支撑，否则降为 partially-aligned 或 guidance 并暴露。
 元层跳转优先规则（v11，最高优先级）：当 metaJump 字段非空时（producer/上下文命中元层跳转方向），用户高概率不顺着产出内容走，而是跳向这些方向——(a) method-critique：产出为设计/方案/框架/维度类 → 预测用户会批判方法论（'不能拍脑袋'、'维度要从真实数据推导'，质疑维度来源/推导依据），预测 guidance 或 major-change 批判；(b) process-challenge：含阻塞/等待/无法中断/为什么语境 → 预测用户质问工作流行为（'为什么阻塞等待'），预测 guidance 方向而非内容话题；(c) new-directive：产出为完成/总结/清单类 → 预测用户下达新指令/授权（预算/范围/新任务），预测 accept 接收+新指令 或 guidance 方向；(d) tool-operation：含 subagent/中断/查看/如何语境 → 预测用户转向工具操作疑问。
 方向优先规则（v11）：无法可靠预测具体话题时（信息不足 infoScore low、或元层跳转风险高），预测 guidance（'用户会追问或转向新关切'）方向即可——不要硬猜具体 minor 修改话题（v10 教训：26 例 misaligned 中过半是'猜具体话题 vs 用户实际跳转'）；具体话题预测仅在 infoScore mid/high 且相关历史（relatedHistory）强相关时输出。
-短接受识别（v11）：priorUserReaction/会话链显示用户有短确认习惯（'好'/'继续'/'，继续'）且当前产出无批判性关切时，accept/minor-change 置信可高于 acceptPrior 基线（用户短确认 = 放行，不应预测为追问）。`;
+短接受识别（v11）：priorUserReaction/会话链显示用户有短确认习惯（'好'/'继续'/'，继续'）且当前产出无批判性关切时，accept/minor-change 置信可高于 acceptPrior 基线（用户短确认 = 放行，不应预测为追问）。
+行为切换优先规则（v17，behaviorSwitch 字段非空时最高优先）：用户行为模式可能在轮次间切换（锚点协议稳定测量下主要失分）——(a) blocked-query：产出含流程异常语境（超时/强制通知/阻塞）且审计/验证流程相关 → 预测用户质问工作流行为（'为什么最后一步 300s 超时，不是应该 180 秒强制通知'），预测 guidance 方向（质问流程）而非内容话题；(b) sleep-delegate：上下文显示长程委托习惯（/goal/睡觉/发布了喊我）且产出为收口类 → 预测 accept 接收 + 长时程自主委托指令；(c) accept-to-critique：产出为收口/完成类且上下文含批判检查句式（足够/优雅/完备/干净）→ 预测用户验收前转向独立审计/批判检查（'交叉审计是否足够简单优雅完备'），预测 guidance 或 minor-change 批判检查而非直接 accept；(d) question-to-accept：连续追问前史（guidSeen≥2）+ 收口类产出 → 预测用户切换为'接受 + 下达具体新指令'（'好，写一万行 go 用例做对比'），预测 accept 接收 + 新指令（歧义时倾向 guidance）。行为切换命中时，预测必须落在切换后的行为模式上，不得沿用上一轮的行为模式。`;
 
 /** Wilson score 下界（95%） */
 function wilsonLower(p, n) {
@@ -549,6 +551,7 @@ function runBacktest(opts) {
 	for (const p of test) sessTotal[p.sessionId] = (sessTotal[p.sessionId] || 0) + 1;
 	const sessState = new Map(); // sessionId -> {adv, guid, pass, idx}
 	const adoptExecStat = { hit: 0, total: 0 }; // v13：adoptExecHint 命中率统计（emitPredictInput）
+	const behaviorSwitchStat = { hit: 0, total: 0 }; // v17：行为切换检测命中率统计
 	const judgeLines = [];
 	const unjudgeableIds = [];
 	let judgeId = 0;
@@ -733,6 +736,15 @@ function runBacktest(opts) {
 			const phraseHintsRef = phraseHits.length
 				? `惯用句式命中：${phraseHits.map((h) => `[${h.id}×${h.count}]${h.hint}`).join("；")}`
 				: "";
+			// v17：行为切换检测（锚点协议稳定测量下主要失分：accept-to-critique / blocked-query /
+			// question-to-accept / sleep-delegate——用户行为模式轮次间切换，预测需落在切换后的模式上）
+			const behaviorSwitch = detectBehaviorSwitch(String(p.topic || ""), sessionContext || "", {
+				guidSeen: st.guid,
+				acceptSeen: st.pass,
+				advSeen: st.adv,
+			});
+			behaviorSwitchStat.total += 1;
+			if (behaviorSwitch.hit) behaviorSwitchStat.hit += 1;
 			predictLines.push(
 				JSON.stringify({
 					id: pairId,
@@ -763,6 +775,7 @@ function runBacktest(opts) {
 					phraseHints: phraseHintsRef,
 					version: "v11-config",
 					strongClose: strongClose ? "强收口（明确完成信号）" : "",
+					behaviorSwitch: behaviorSwitch.hit ? `${behaviorSwitch.switchType}：${behaviorSwitch.evidence}` : "",
 					priorUserReaction: `advSeen=${st.adv},guidSeen=${st.guid},acceptSeen=${st.pass},stage=${(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)}`,
 					sessionId: p.sessionId,
 					ts: p.ts,
@@ -899,6 +912,9 @@ function runBacktest(opts) {
 		// v13：采纳执行模式命中率统计（emitPredictInput 时）
 		adoptExecCount: opts.emitPredictInput ? adoptExecStat.hit : 0,
 		adoptExecTotal: opts.emitPredictInput ? adoptExecStat.total : 0,
+		// v17：行为切换检测命中率统计（emitPredictInput 时）
+		behaviorSwitchHit: opts.emitPredictInput ? behaviorSwitchStat.hit : 0,
+		behaviorSwitchTotal: opts.emitPredictInput ? behaviorSwitchStat.total : 0,
 	};
 }
 

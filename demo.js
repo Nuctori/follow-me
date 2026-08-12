@@ -29,6 +29,7 @@ const {
 	summarizeUserProfile,
 	loadSemanticDimensions,
 } = require("./src/backtest");
+const { detectBehaviorSwitch } = require("./src/switchdetect");
 const { learnNaiveBayes, classify } = require("./src/classifier");
 const { computeInfoScore } = require("./src/infodim");
 const { Lantern } = require("./src/index");
@@ -1483,6 +1484,51 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	assert.strictEqual(typeof mX.exposureGapRate, "number", "指标 exposureGapRate");
 	fsy.rmSync(tdir3, { recursive: true, force: true });
 	console.log("PASS  生产就绪补全: Q-06a/Q-07/Q-12/Q-14 四修复 + 在线循环冒烟");
+}
+
+// === v17 行为切换检测自检 ===
+{
+	// (c) accept-to-critique：收口类产出 + 批判检查句式上下文
+	const b1 = detectBehaviorSwitch(
+		"完成。三轮交叉审计闭环，UAF 修复已提交，CI 全绿。",
+		"[用户回应] 交叉审计是否足够简单优雅完备？",
+		{ guidSeen: 1, acceptSeen: 1, advSeen: 0 },
+	);
+	assert.strictEqual(b1.switchType, "accept-to-critique", `收口+批判句式 → accept-to-critique（got ${b1.switchType}）`);
+
+	// (b) blocked-query：流程异常语境（超时/强制通知）+ 审计流程
+	const b2 = detectBehaviorSwitch(
+		"完成回归验证：三处改造真实行为已确认。",
+		"[产出] 最后一步审计 300s 超时",
+		{ guidSeen: 1, acceptSeen: 0, advSeen: 0 },
+	);
+	assert.strictEqual(b2.switchType, "blocked-query", `超时语境 → blocked-query（got ${b2.switchType}）`);
+
+	// (d) sleep-delegate：长程委托习惯 + 收口类
+	const b3 = detectBehaviorSwitch(
+		"v13 已交付，主门稳定达标（70.8/14.6%）。",
+		"[用户回应] 我要睡觉了，你自行编排工作流持续迭代，发布了喊我",
+		{ guidSeen: 1, acceptSeen: 1, advSeen: 0 },
+	);
+	assert.strictEqual(b3.switchType, "sleep-delegate", `长程委托习惯+收口 → sleep-delegate（got ${b3.switchType}）`);
+
+	// (a) question-to-accept：连续追问前史 + 收口类产出
+	const b4 = detectBehaviorSwitch(
+		"完成。方案已落地，生产就绪证明齐备。",
+		"[用户回应] 怎么验证？[用户回应] 具体怎么做？",
+		{ guidSeen: 2, acceptSeen: 0, advSeen: 0 },
+	);
+	assert.strictEqual(b4.switchType, "question-to-accept", `连续追问+收口 → question-to-accept（got ${b4.switchType}）`);
+
+	// 无信号 → 不命中
+	const b5 = detectBehaviorSwitch("实现了某功能的中期进度更新，未完待续。", "", { guidSeen: 0, acceptSeen: 0, advSeen: 0 });
+	assert.strictEqual(b5.hit, false, `无切换信号 → null（got ${b5.switchType}）`);
+
+	// 静态词表完整性
+	const sw = require("./src/switchdetect");
+	assert.ok(Array.isArray(sw.CLOSE_WORDS) && sw.CLOSE_WORDS.length > 10, "CLOSE_WORDS 词表非空");
+
+	console.log("PASS  v17: 行为切换检测 — accept-to-critique/blocked-query/sleep-delegate/question-to-accept 四型命中 + 无信号不触发");
 }
 
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

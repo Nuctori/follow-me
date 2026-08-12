@@ -784,3 +784,17 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 **修正**：src/scoremath.js 新增 synthesizeConsistency——followupScore=0/null（非追问预测）→ consistency=matchScore（followup 权重并入 match）；追问预测 → 原公式。src/backtest.js readJudgeOutput 读行含三维子分时按修正公式重算（verdict 缺省按重算值推断）；docs/judge-template.md 同步；run-backtest-real.js --score 输出标注 formula=anchors-v1-fixed。
 
 **稳定测量结论**：锚点协议下 v11 配置真实基线 = 58.6/21.3%（修正公式后；v11 当年宽松评分 74.8 为 judge 宽松度虚高）；v11-v16 微调波动主因 = 测量噪声（同配置 v11/v16 宽松 judge 差 30 分）。v12-v15 微调（adoptExec/contextJump/句式）经确认净负收益，已回退保留 metaJump。
+
+## v17 行为切换预判（锚点协议稳定测量下主要失分）
+
+**背景**：稳定测量基线 58.6/21.3%（锚点+修正公式）。v16a misaligned 案例分析归因——用户行为模式轮次间切换：①accept-to-critique（收口类产出 → 用户转向独立审计/批判检查："交叉审计是否足够简单优雅完备"×3、"这个项目行为足够干净了吗"）；②blocked-query（流程异常语境 → 质问工作流行为："为什么最后一步 300s 超时，不是应该 180 秒强制通知"）；③question-to-accept（连续追问前史 + 收口 → 切到"接受+具体新指令"）；④sleep-delegate（长程委托习惯 → 布置无人值守任务）。
+
+**实现**：
+
+- `src/switchdetect.js`（新增）：detectBehaviorSwitch(producer, sessionContext, prior) 纯函数，四型规则 + 证据文本；CRITIQUE_PHRASES 收紧（排除"验证/证明"等宽泛追问词，防与 question-to-accept 混淆）
+- `src/backtest.js`：emitPredictInput 每行新增 behaviorSwitch 字段（`type：evidence`）；PREDICT_FRAME 新增"行为切换优先规则（v17）"——切换命中时预测必须落在切换后的行为模式上；behaviorSwitchHit/Total 统计
+- `demo.js`：新增 v17 自检节（四型命中 + 无信号不触发 + 词表完整性）
+
+**验证**：node demo.js 全 PASS（含 v17 节）。真实数据 107 对：behaviorSwitch 命中 66/107（accept-to-critique 25、blocked-query 30、sleep-delegate 11；question-to-accept 需 guidSeen≥2 场景较少）。
+
+**待办**：父代理重跑预测 v17 + 锚点协议 judge，对比稳定基线 58.6/21.3%。
