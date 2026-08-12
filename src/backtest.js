@@ -17,6 +17,7 @@ const { activateDims } = require("./dimgraph");
 const { buildThinkingProfile, detectDirectCmd } = require("./calib");
 const { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS } = require("./jumpchain");
 const { detectBehaviorSwitch } = require("./switchdetect");
+const { shouldStop, PREDICT_FRAME_EFFECTIVENESS } = require("./stopdetect");
 const { matchPhrases } = require("./phrases");
 const { loadSessionChain, summarizeSessionChain } = require("./chainify");
 /**
@@ -620,6 +621,7 @@ function runBacktest(opts) {
 	const sessState = new Map(); // sessionId -> {adv, guid, pass, idx}
 	const adoptExecStat = { hit: 0, total: 0 }; // v13：adoptExecHint 命中率统计（emitPredictInput）
 	const behaviorSwitchStat = { hit: 0, total: 0 }; // v17：行为切换检测命中率统计
+	const stopStat = { hit: 0, total: 0 }; // v25：停机判断命中率统计（该停就停——追问有效度①）
 	const topicJumpStat = { hit: 0, total: 0 }; // v22：topic-jump 话题跳跃检测命中率统计（emitPredictInput）
 	const judgeLines = [];
 	const unjudgeableIds = [];
@@ -823,7 +825,16 @@ function runBacktest(opts) {
 				advSeen: st.adv,
 			}, strongClose);
 			behaviorSwitchStat.total += 1;
+			behaviorSwitchStat.total += 1;
 			if (behaviorSwitch.hit) behaviorSwitchStat.hit += 1;
+			// v25：停机判断（追问有效度①——该停就停：完整可验收 + 批判关切覆盖 + 无未决追问 → 预测收口不追问）
+			const stopRes = shouldStop(
+				String(p.topic || ""),
+				opts.userProfile && opts.userProfile.critiqueProfile,
+				{ guidSeen: st.guid, acceptSeen: st.pass },
+			);
+			stopStat.total += 1;
+			if (stopRes.stop) stopStat.hit += 1;
 			predictLines.push(
 				JSON.stringify({
 					id: pairId,
@@ -832,7 +843,7 @@ function runBacktest(opts) {
 					sessionChain: String(sessionChain || "").slice(0, 200),
 					relatedChains: relatedChainParts.join("\n").slice(0, 250) || "",
 					relatedHistory: related.length
-						? related.slice(0, 2).map((r) => `[#${r.rank}] 产出: ${String(r.producerSnippet || "").slice(0, 80)}\n  回应: ${String(r.userReply || "").slice(0, 40)}`).join("\n")
+						? related.slice(0, 2).map((r) => `[#$r.rank] 产出: $String(r.producerSnippet || "").slice(0, 80)\n  回应: $String(r.userReply || "").slice(0, 40)`).join("\n")
 						: "",
 					profile8L: String(profile8Summary || "").slice(0, 200),
 					dimLayer: JSON.stringify(dimLayerInfo).slice(0, 200),
@@ -841,7 +852,7 @@ function runBacktest(opts) {
 					smokeTestHint: smokeTestHint
 						? `冒烟测试反馈（v24：产出为实现/修复/构建类 → 用户会测试产物并反馈发现的 bug/问题——预测 guidance/minor 方向，具体 bug 不可预测靠暴露）`
 						: "",
-					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行模式：${String(adoptExec.basis).slice(0, 150)}` : "",
+					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行模式：$String(adoptExec.basis).slice(0, 150)` : "",
 					userModelSummary: String(userModelSummary || "").slice(0, 360),
 					profileSummary: String(structuredSummary || userModelSummary || "").slice(0, 260),
 					infoScore: info.score,
@@ -851,7 +862,7 @@ function runBacktest(opts) {
 						? (PREDICT_FRAME.slice(0, 500) + "\n" + PREDICT_FRAME_TOPIC_JUMP).slice(0, 1500)
 						: PREDICT_FRAME.slice(0, 450),
 					topicJumpCandidates: topicJumpCandidates
-						? `若跳转最可能向：${topicJumpCandidates}（用户历史高频话题域/相关历史主题）`
+						? `若跳转最可能向：$topicJumpCandidates（用户历史高频话题域/相关历史主题）`
 						: "",
 					thinkingProfile: String(thinkingProfile || "").slice(0, 200),
 					acceptPrior,
@@ -861,8 +872,21 @@ function runBacktest(opts) {
 					phraseHints: String(phraseHintsRef || "").slice(0, 150),
 					version: "v11-config",
 					strongClose: strongClose ? "强收口（明确完成信号）" : "",
+					shouldStopHint: stopRes.stop
+						? `该停（追问有效度①：${stopRes.reason}）——应预测收口（accept/minor-change），不得再追问（该停没停=低效追问）`
+						: stopRes.parts.unresolved.length
+							? `未到停机：批判关切未响应（${stopRes.parts.unresolved.join("、")}）——追问应指向这些痛点方向`
+							: stopRes.parts.pending
+								? "未到停机：会话内连续追问未收口——预测用户继续追问/批判检查"
+								: "",
+					predictFrame: [
+						metaJump.some((m) => m.type === "topic-jump")
+							? PREDICT_FRAME.slice(0, 500) + "\n" + PREDICT_FRAME_TOPIC_JUMP
+							: PREDICT_FRAME.slice(0, 450),
+						PREDICT_FRAME_EFFECTIVENESS,
+					].join("\n").slice(0, 1500),
 					behaviorSwitch: behaviorSwitch.hit ? `${String(behaviorSwitch.switchType).slice(0, 60)}：${String(behaviorSwitch.evidence).slice(0, 110)}` : "",
-					priorUserReaction: `advSeen=${st.adv},guidSeen=${st.guid},acceptSeen=${st.pass},stage=${(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)}`,
+					priorUserReaction: `advSeen=$st.adv,guidSeen=$st.guid,acceptSeen=$st.pass,stage=$(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)`,
 					sessionId: p.sessionId,
 					ts: p.ts,
 				}),
@@ -925,7 +949,7 @@ function runBacktest(opts) {
 			fs.mkdirSync(path.dirname(opts.emitJudgeInput), { recursive: true });
 			fs.writeFileSync(opts.emitJudgeInput, judgeLines.join("\n") + "\n");
 		} catch (e) {
-			return { total: pairs.length, error: `judge input write failed: ${e.message}` };
+			return { total: pairs.length, error: `judge input write failed: $e.message` };
 		}
 	}
 	// FR-22：predict 输入落盘（LLM 预测器输入）
@@ -934,7 +958,7 @@ function runBacktest(opts) {
 			fs.mkdirSync(path.dirname(opts.emitPredictInput), { recursive: true });
 			fs.writeFileSync(opts.emitPredictInput, predictLines.join("\n") + "\n");
 		} catch (e) {
-			return { total: pairs.length, error: `predict input write failed: ${e.message}` };
+			return { total: pairs.length, error: `predict input write failed: $e.message` };
 		}
 	}
 	if (observed === 0)
@@ -1015,7 +1039,7 @@ function evaluateGates(result) {
 	let mainPass, mainReason;
 	if (main.status === "suspended") {
 		mainPass = false;
-		mainReason = `样本不足，门挂起（n=${main.n}<20）`;
+		mainReason = `样本不足，门挂起（n=$main.n<20）`;
 	} else {
 		mainPass = main.status === "passed";
 		mainReason = `mainGate=${main.status}（acc=${main.acc}, n=${main.n}）`;

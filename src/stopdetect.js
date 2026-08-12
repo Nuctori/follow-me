@@ -1,0 +1,80 @@
+/**
+ * 提灯 v25 — 停机判断（追问有效度 ①：该停就停）
+ * 用户决策：核心 = 用户立场下的有效追问——该收口不收口 = 低效追问。
+ * shouldStop(producer, critiqueProfile, prior)：
+ *   (a) producer 完整可验收（收口词命中 STRONG_CLOSE_WORDS）
+ *   (b) 用户批判档案无未响应关切（high 关切均有证据词覆盖：测试/审计/验收/完成度）
+ *   (c) 用户 prior 无未决追问（guidSeen 低 或 最近已收口 acceptSeen≥1）
+ *   三条件齐 → stop=true，预测收口（accept/minor-change），不追问。
+ * 纯函数，零依赖（STRONG_CLOSE_WORDS 从 jumpchain 引入，无循环依赖）。
+ */
+const { STRONG_CLOSE_WORDS } = require("./jumpchain");
+
+/** 批判关切 → 证据词映射（producer 命中任一证据词 = 该关切已覆盖；无 g 标志防 lastIndex 状态漂移） */
+const CRITIQUE_EVIDENCE = [
+	{ matcher: /测试|用例|CI|覆盖|证明|验证|全绿/i, label: "测试/证明义务" },
+	{ matcher: /审计|交叉|独立|复核|审查/i, label: "审计/交叉验证" },
+	{ matcher: /验收|清单|完成|收尾|全部|剩余|核对/i, label: "验收/完成度" },
+	{ matcher: /进度|推进|已(完成|落地|交付)|全部(完成|落地)/i, label: "进度/效率" },
+];
+
+/**
+ * producer 是否覆盖某条批判关切。
+ * @param {string} producer
+ * @param {{critiqueType?:string}} concern 批判档案条目
+ * @returns {boolean}
+ */
+function concernCovered(producer, concern) {
+	const type = String((concern && concern.critiqueType) || "").toLowerCase();
+	let matchedRule = false;
+	for (const rule of CRITIQUE_EVIDENCE) {
+		const labels = rule.label.split("/");
+		const typeMatches = labels.some((k) => type.includes(k.toLowerCase()));
+		if (!typeMatches) continue;
+		matchedRule = true;
+		if (rule.matcher.test(producer)) return true;
+	}
+	// 有关联证据规则但 producer 未提供证据 → 该关切未覆盖
+	if (matchedRule) return false;
+	// 无关联规则（无法映射类型）→ 宽松判覆盖（不阻塞收口，宁可放行给暴露兜底）
+	return true;
+}
+
+/**
+ * 停机判断（该停就停——追问有效度①）。
+ * @param {string} producer 当前产出文本
+ * @param {Array<{critiqueType:string,strength:string}>} [critiqueProfile] 批判档案（用户痛点）
+ * @param {{guidSeen?:number,acceptSeen?:number}} [prior] 会话内先验（未决追问/已收口）
+ * @returns {{stop:boolean, reason:string, parts:{closeHit:boolean, unresolved:string[], pending:boolean}}}
+ */
+function shouldStop(producer, critiqueProfile = [], prior = {}) {
+	const text = String(producer || "");
+	// (a) 完整可验收
+	const closeHit = STRONG_CLOSE_WORDS.some((w) => text.includes(w));
+	if (!closeHit) {
+		return { stop: false, reason: "producer 无收口信号（未达完整可验收）", parts: { closeHit: false, unresolved: [], pending: false } };
+	}
+	// (b) 批判关切未响应
+	const highConcerns = (critiqueProfile || []).filter((c) => !c.strength || String(c.strength).includes("high"));
+	const unresolved = highConcerns.filter((c) => !concernCovered(text, c));
+	if (unresolved.length > 0) {
+		return {
+			stop: false,
+			reason: `批判关切未响应：${unresolved[0].critiqueType || "unknown"}`,
+			parts: { closeHit: true, unresolved: unresolved.map((c) => c.critiqueType || "?"), pending: false },
+		};
+	}
+	// (c) 无未决追问（连续追问未收口 → 不停；已收口过 → 可停）
+	const guidSeen = Number(prior.guidSeen) || 0;
+	const acceptSeen = Number(prior.acceptSeen) || 0;
+	const pending = guidSeen >= 2 && acceptSeen < 1;
+	if (pending) {
+		return { stop: false, reason: `会话内连续追问未收口（guidSeen=${guidSeen}, acceptSeen=${acceptSeen}）`, parts: { closeHit: true, unresolved: [], pending: true } };
+	}
+	return { stop: true, reason: "完整可验收 + 批判关切已覆盖 + 无未决追问", parts: { closeHit: true, unresolved: [], pending: false } };
+}
+
+/** PREDICT_FRAME 追问有效度段（该停就停 + 问对方向）——注入 predictFrame 供 LLM 预测器参考 */
+const PREDICT_FRAME_EFFECTIVENESS = `追问有效度规则（用户立场，违反即低效追问，最高优先）：①该停就停——当 producer 完整可验收（收口词如发布/CI全绿/验收通过/完成交付 + 批判关切已覆盖：测试/审计/验收/完成度证据）且用户无未决追问时，应预测收口（accept/minor-change），不得再追问——该停没停=低效追问；②要问就问对方向——需要追问时，追问必须指向用户真实痛点方向（批判档案 top 关切：测试覆盖不足/审计缺失/未验收收口/完成度质疑），预测"用户会追问 X（痛点方向）"；③痛点方向明确→具体话题；不明确→方向级 guidance（不硬猜具体 minor 话题，暴露兜底）。`;
+
+module.exports = { shouldStop, concernCovered, CRITIQUE_EVIDENCE, PREDICT_FRAME_EFFECTIVENESS };

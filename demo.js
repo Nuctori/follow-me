@@ -1794,6 +1794,31 @@ assert.ok(isDivergent(null, { id: "d", verdict: "consistent", consistency: 80 })
 	assert.ok(mjRow2.majorityVerdict === "partially-aligned" && mjRow2.medianConsistency === 55, `分歧样本第 3 judge 打破平局（got ${mjRow2.majorityVerdict}/${mjRow2.medianConsistency}）`);
 	assert.ok(mjRes.stats.majorityAgreeRate === 1, "多数决收敛率 100%");
 	console.log("PASS  majority-judge: 归一化/分歧判定/多数决/中位数/成本比/收敛率全通过");
+	console.log("PASS  majority-judge: 归一化/分歧判定/多数决/中位数/成本比/收敛率全通过");
+}
+
+// ===== v25：停机判断（追问有效度①——该停就停）=====
+{
+	const { shouldStop } = require("./src/stopdetect");
+	const critiqueFixture = [
+		{ critiqueType: "测试覆盖不足/证明义务缺失", strength: "high" },
+		{ critiqueType: "审计机制缺失/未交叉审计", strength: "high" },
+		{ critiqueType: "未验收就收口/完成声明质疑", strength: "high" },
+	];
+	// 完整可验收 + 批判覆盖 + 无未决追问 → 该停（预测收口不追问）
+	const s1 = shouldStop("最终交付。CI 全绿，测试全部通过（覆盖 100%），交叉审计通过，验收清单逐项核验完成，已发布。", critiqueFixture, { guidSeen: 0, acceptSeen: 1 });
+	assert.ok(s1.stop === true, `完整可验收应停机（got stop=${s1.stop}: ${s1.reason}）`);
+	assert.ok(s1.reason.includes("完整可验收"), "停机原因含完整可验收");
+	// 声称完成但无收口/证据 → 不停（批判关切未响应）
+	const s2 = shouldStop("完成。功能已实现。", critiqueFixture, { guidSeen: 0, acceptSeen: 0 });
+	assert.ok(s2.stop === false, "无收口信号应不停");
+	// 完整可验收但连续追问未收口 → 不停
+	const s3 = shouldStop("最终交付。CI 全绿，测试全部通过，验收清单完成，交叉审计通过。", critiqueFixture, { guidSeen: 3, acceptSeen: 0 });
+	assert.ok(s3.stop === false && s3.parts.pending === true, `连续追问未收口应不停（got ${s3.reason}）`);
+	// 收口词命中但批判关切未覆盖（无审计证据）→ 不停
+	const s4 = shouldStop("最终交付。CI 全绿，测试全部通过，验收清单完成。", critiqueFixture, { guidSeen: 0, acceptSeen: 0 });
+	assert.ok(s4.stop === false && s4.parts.unresolved.length > 0, `审计关切未响应应不停（got unresolved=${JSON.stringify(s4.parts.unresolved)}）`);
+	console.log("PASS  stopdetect: 该停就停（完整可验收+批判覆盖+无未决）/ 未达停机的三种情况全通过");
 }
 
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

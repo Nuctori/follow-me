@@ -972,3 +972,11 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 - CLI 冒烟：`--merge`（2 样本 1 分歧，costRatio 2.5）+ `--resolve`（thirdJudged=1，majorityAgreeRate=1，分歧样本第 3 judge 打破平局）——合成重叠分片验证通过。
 - `--score --mj` 集成冒烟：report.majority={rows, enabled, note} + versions.majority 生效。
 - **已知数据事实**：现有 judge-output-v24 分片是不重叠的（part1=47 行、part2=46 行，id 零重叠——两轮 judge 各评一半）。正式多数决评估需要**重叠分片**（同一配对被 2 个 judge 各评一次），由协议文档化并在下一轮评估执行。
+
+## v25 追问有效度优化（停机判断 + 方向效益）
+
+- **src/stopdetect.js（新）**：`shouldStop(producer, critiqueProfile, prior)`——用户立场下的有效追问①该停就停：完整可验收（STRONG_CLOSE_WORDS 收口词）+ 批判档案 high 关切证据覆盖（CRITIQUE_EVIDENCE 映射：测试/审计/验收/进度）+ 无未决追问（guidSeen<2 或 acceptSeen≥1）→ stop=true，预测收口不追问。
+- **concernCovered**：批判类型关联证据规则，producer 提供证据=已覆盖；有规则但无证据=未响应（该追问）；无规则=宽松覆盖。正则无 g 标志（防 lastIndex 状态漂移）。
+- **PREDICT_FRAME_EFFECTIVENESS**：追问有效度规则注入 predictFrame——该停没停=低效追问禁止；追问必须指向用户痛点方向（批判档案 top 关切）；痛点明确→具体话题，不明确→方向级 guidance。
+- **emitPredictInput 集成**：`shouldStopHint` 字段（该停/批判未响应/未决追问三态）+ stopStat 统计 + predictFrame 拼接有效度段（slice 0-1500）。
+- **验证**：demo.js 新增 stopdetect 自检节（4 断言：完整可验收停机/无收口不停/未决追问不停/批判未响应不停）全 PASS；--predict 实跑 shouldStopHint 该停 29/108，predictFrame 含有效度段，行 4.4KB。
