@@ -125,6 +125,24 @@ function loadJumpProfile() {
 	return [];
 }
 
+/** 读取 per-user 批判档案（用户痛点关切——v27 痛点候选来源；容错：缺失/损坏返回空数组） */
+function loadCritiqueProfile() {
+	const candidates = [
+		path.join(process.cwd(), "outputs", "user-critique-jump-profile.json"),
+		path.join(__dirname, "..", "outputs", "user-critique-jump-profile.json"),
+	];
+	for (const f of candidates) {
+		if (!fs.existsSync(f)) continue;
+		try {
+			const obj = JSON.parse(fs.readFileSync(f, "utf8"));
+			if (obj && Array.isArray(obj.critiqueProfile)) return obj.critiqueProfile;
+		} catch {
+			/* 损坏则忽略 */
+		}
+	}
+	return [];
+}
+
 /**
  * 检测 producer 命中哪些跳跃触发模式（关键词子串匹配 matchKeywords）。
  * 命中条目按 strength（high>medium>low）排序，topN 截断。
@@ -292,4 +310,4 @@ function detectContextJump(producer, sessionContext = "") {
 	return { hit: false, basis: `producer 与最近转向回应主题重叠率 ${overlapRatio.toFixed(2)}，话题同步` };
 }
 
-module.exports = { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS, META_JUMP_RULES };
+module.exports = { jumpChainMatch, loadJumpProfile, loadCritiqueProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS, META_JUMP_RULES };

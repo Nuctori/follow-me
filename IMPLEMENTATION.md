@@ -1012,3 +1012,18 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
   - docs/judge-template.md：四维子分定义 + 新合成公式 + 输出协议加 goalAchievementScore 字段。
   - demo.js：synthesizeConsistency 第 4 维单测（追问+goal / 非追问+goal / 收口过早压低 / goal 缺失回退）。
 - 重评 v26（新协议 4 维）后报告目标达成率均值（分层：追问类/收口类）。
+
+## v27：方向+候选策略推广（痛点候选——具体点不可预知但痛点方向可预测）
+
+- 背景：v26g partially 45 个中 topic 12 + granularity 15——预测能判断"用户会追问/批判"方向（93.7% 可靠）但猜不中具体追问/批判点（"readme 需要设计哲学"非"npm 安装"/"效应模型太粗"非"管线方法论"）；根因=具体点依赖用户对产出的具体观察（信息缺失），但痛点方向可预测。
+- 实现：
+  - src/backtest.js `painPointCandidates(producer, critiqueProfile, related)`：从批判档案 top 关切（critiqueType 关键词 × producer 命中 + triggerPattern 弱命中 + high 加权）取前 3 + relatedHistory 用户具体措辞（去噪 4-gram）补充最多 2 个 → 输出前 3 候选 + 来源标注（档案/历史措辞）；空候选=方向级 guidance（暴露兜底）。
+  - src/jumpchain.js `loadCritiqueProfile()`：读取 user-critique-jump-profile.json 的 critiqueProfile 键（与 loadJumpProfile 同文件不同键；原实现只取 jumpProfile，批判档案从未被加载——v27 修复）。
+  - src/stopdetect.js PREDICT_FRAME_EFFECTIVENESS ③④ 升级：追问/批判预测必须带"痛点方向 + 最可能具体点候选"（格式："用户会追问 X（痛点：审计/测试覆盖…），最可能具体点：Y 或 Z"）；收口追加指令也带候选（"接受+追加：最可能追加审计指令或下一步任务"）。
+  - emitPredictInput：新增 painPointCandidates 字段 + predictFrame 追加痛点候选段（修复 slice 截断：候选段置于 EFFECTIVENESS 之前，slice 上限 420→460）。
+  - demo.js：painPointCandidates-v27 自检（测试/审计痛点候选 + 历史措辞补充 + 空候选暴露兜底）。
+- 验证：
+  - node demo.js 全 PASS（含新自检节）。
+  - node run-backtest-real.js --predict：125 对，painPointCandidates 125/125（批判档案候选，如"测试覆盖不足/证明义务缺失、审计机制缺失/未交叉审计、未验收就口/完成声明质疑"），predictFrame 含痛点候选 125/125。
+  - node --check src/backtest.js src/jumpchain.js src/stopdetect.js 语法 OK。
+  - 待验证：重跑 v27 预测 + 3-judge 多数决评判（目标：partially 中候选命中率提升、mean 冲 70）。

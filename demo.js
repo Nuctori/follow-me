@@ -1861,4 +1861,30 @@ assert.ok(isDivergent(null, { id: "d", verdict: "consistent", consistency: 80 })
 	console.log("PASS  stopdetect-v26: 收口模式（验收检查点覆盖判定 + minor-change 规则 + 纯 accept 置信上限 0.35 + 常驻验收检查）");
 }
 
+// ===== v27：方向+候选策略推广（痛点候选——具体追问/批判点不可预知但痛点方向可预测）=====
+{
+	const { painPointCandidates } = require("./src/backtest");
+	const critiqueFixtureV27 = [
+		{ critiqueType: "测试覆盖不足/证明义务缺失", strength: "high", triggerPattern: "产出声称完成、补了测试或 CI，但用户追问证明义务" },
+		{ critiqueType: "审计机制缺失/未交叉审计", strength: "high", triggerPattern: "关键环节若没提交叉审计，用户会主动要求补上" },
+		{ critiqueType: "未验收就收口/完成声明质疑", strength: "high", triggerPattern: "完成声明无验收清单时用户质疑" },
+	];
+	// 1. 测试覆盖关切 producer → 候选含测试相关具体点（档案 top 关切命中）
+	const p1 = painPointCandidates("最终交付。CI 全绿，测试全部通过，已发布。", critiqueFixtureV27, []);
+	assert.ok(p1.candidates.includes("测试覆盖不足"), `测试关切 producer 应产出测试覆盖候选（got ${p1.candidates}）`);
+	assert.ok(p1.sourceNote.includes("批判档案"), `候选来源标注含批判档案（got ${p1.sourceNote}）`);
+	// 2. 审计关切 producer → 候选含审计（cross-audit）
+	const p2 = painPointCandidates("实现完成。已推送，工作树干净，剩余工作仅标记。", critiqueFixtureV27, []);
+	assert.ok(p2.candidates.includes("审计机制缺失"), `无审计证据产出应产出审计候选（got ${p2.candidates}）`);
+	// 3. relatedHistory 用户具体措辞补充候选
+	const p3 = painPointCandidates("方案已落地。", critiqueFixtureV27, [
+		{ userReply: "交叉审计是否足够简单优雅完备，然后发布" },
+	]);
+	assert.ok(p3.phrases.length > 0, `relatedHistory 应补充用户措辞候选（got phrases=${JSON.stringify(p3.phrases)}）`);
+	// 4. 无相关产出 + 无历史 → 候选为空（方向级 guidance，暴露兜底）
+	const p4 = painPointCandidates("随机内容。", [], []);
+	assert.ok(p4.candidates === "", `无关场景候选应为空（got ${p4.candidates}）`);
+	console.log("PASS  painPointCandidates-v27: 方向+候选推广（测试/审计痛点候选 + 历史措辞补充 + 空候选暴露兜底）");
+}
+
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

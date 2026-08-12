@@ -15,7 +15,7 @@ const { computeInfoScore } = require("./infodim");
 const { buildHistoryIndex, retrieveRelated } = require("./rag");
 const { activateDims } = require("./dimgraph");
 const { buildThinkingProfile, detectDirectCmd } = require("./calib");
-const { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS } = require("./jumpchain");
+const { jumpChainMatch, loadJumpProfile, loadCritiqueProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS } = require("./jumpchain");
 const { detectBehaviorSwitch } = require("./switchdetect");
 const { shouldStop, acceptanceChecksCovered, PREDICT_FRAME_EFFECTIVENESS } = require("./stopdetect");
 const { matchPhrases } = require("./phrases");
@@ -74,7 +74,74 @@ function buildTopicJumpCandidates(related, dominantTopics, n = 5) {
 		.sort((a, b) => b[1] - a[1])
 		.slice(0, n)
 		.map(([w]) => w)
-	.join(", ");
+		.join(", ");
+}
+
+/**
+ * v27：痛点候选生成（方向+候选策略推广）——partially 45 中 topic 12 + granularity 15 的根因 =
+ * 具体追问/批判点依赖用户对产出的具体观察（信息缺失），但痛点方向可预测。
+ * 对任意追问/批判场景生成"最可能具体点候选"：
+ *   (a) 批判档案 top 关切（critiqueType 关键词 × producer 命中 + triggerPattern 弱命中 + high 加权）取前 3；
+ *   (b) relatedHistory 用户具体措辞（4-gram 去噪）补充最多 2 个；
+ *   (c) 输出前 3 候选 + 来源标注（档案/用户历史措辞）。
+ * 纯函数零依赖。候选为空 = 方向级 guidance（暴露兜底，不硬猜）。
+ * @param {string} producer 当前产出
+ * @param {Array<{critiqueType:string,strength?:string,triggerPattern?:string}>} [critiqueProfile] 批判档案（用户痛点）
+ * @param {Array<{userReply?:string}>} [related] 相关历史配对
+ * @returns {{painPoints:string[], phrases:string[], candidates:string, sourceNote:string}}
+ */
+function painPointCandidates(producer, critiqueProfile = [], related = []) {
+	const text = String(producer || "");
+	// 1. 批判档案关切相关性（critiqueType 分词组 × producer 命中 + triggerPattern 弱命中 + high 加权）
+	const scored = [];
+	for (const c of critiqueProfile || []) {
+		const type = String((c && c.critiqueType) || "");
+		if (!type) continue;
+		const words = type.split(/[/、/]/).map((w) => w.trim()).filter((w) => w && w.length >= 2);
+		let score = 0;
+		for (const w of words) {
+			if (text.includes(w)) score += 3;
+		}
+		const trigger = String((c && c.triggerPattern) || "");
+		if (trigger) {
+			const triggerWords = trigger.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, " ").split(/\s+/).filter((w) => w.length >= 2);
+			let trigHits = 0;
+			for (const w of triggerWords) {
+				if (text.includes(w)) trigHits += 1;
+			}
+			score += Math.min(trigHits, 2);
+		}
+		if (String((c && c.strength) || "").includes("high")) score += 1;
+		scored.push({ type, score });
+	}
+	scored.sort((a, b) => b.score - a.score);
+	const topConcerns = scored.slice(0, 3).filter((x) => x.score > 0);
+	const painPoints = topConcerns.map((x) => x.type);
+	// 2. relatedHistory 用户具体措辞补充（当前场景用户实际表达的关切短语，去噪 4-gram）
+	const NOISE_PHRASE = /完成|进行|内容|相关|部分|已经|需要|可以|这个|一个|还有|然后|因为|所以|如果|虽然|全部|没有|这里|目前|当前|问题|方法|我们|你们|他们|还是|以及|或者|以及|继续|应该|是否|怎么|什么/;
+	const freq = new Map();
+	for (const r of related || []) {
+		const reply = String((r && r.userReply) || "");
+		const cjk = reply.replace(/[^\u4e00-\u9fff]/g, "");
+		if (cjk.length >= 4) {
+			for (let i = 0; i <= cjk.length - 4; i++) {
+				const g = cjk.slice(i, i + 4);
+				if (!NOISE_PHRASE.test(g)) freq.set(g, (freq.get(g) || 0) + 1);
+			}
+		}
+	}
+	const topPhrases = [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([g]) => g);
+	// 3. 组装（前 3 候选：痛点优先，不足由历史措辞补位）
+	const candidates = [...painPoints, ...topPhrases].slice(0, 3).join("、");
+	const sourceNote =
+		topConcerns.length && topPhrases.length
+			? `候选来源：批判档案 ${topConcerns.length} 项 + 用户历史措辞(${topPhrases.join(" / ")})`
+			: topConcerns.length
+				? `候选来源：批判档案 ${topConcerns.length} 项`
+				: topPhrases.length
+					? `候选来源：用户历史措辞(${topPhrases.join(" / ")})`
+					: "";
+	return { painPoints, phrases: topPhrases, candidates, sourceNote };
 }
 
 /** Wilson score 下界（95%） */
@@ -669,7 +736,8 @@ function runBacktest(opts) {
 	const thinkingProfile = buildThinkingProfile(profile8);
 	// 跳跃推理链（per-user 档案）：全局加载一次，每行按 producer 匹配（发散跳跃拆解为推理链维度）
 	const jumpProfile = loadJumpProfile();
-	// 会话链抽象（用户决策：会话 → 链，逐层抽象，预测时注入相关链供 AI 参考思维模式）
+	// v27：批判档案（用户痛点关切——painPointCandidates 候选来源；与 jumpProfile 同文件不同键）
+	const critiqueProfile = loadCritiqueProfile();
 	const chainsDir = opts.chainsDir || path.join(process.cwd(), "chains");
 	const chainCache = new Map(); // sessionId|cutoff -> 链摘要（避免重复读文件）
 	const chainSummaryOf = (sessionId, cutoff = null) => {
@@ -780,8 +848,16 @@ function runBacktest(opts) {
 			const topicJumpCandidates = metaJump.some((m) => m.type === "topic-jump")
 				? buildTopicJumpCandidates(related, opts.userProfile && opts.userProfile.dominantTopics)
 				: "";
+			// v27：痛点候选（方向+候选策略推广——partially 45 中 topic 12 + granularity 15：
+			// 具体追问/批判点依赖用户对产出的具体观察（信息缺失）但痛点方向可预测；
+			// 具体追问/批判点依赖用户对产出的具体观察（信息缺失）但痛点方向可预测；
+			// 对任意追问/批判场景生成最可能具体点候选，供 PREDICT_FRAME 引用）
+			const painCands = painPointCandidates(
+				String(p.topic || ""),
+				critiqueProfile,
+				related,
+			);
 			// v15：短确认习惯检测收紧——近因（会话上下文最后 120 字符）+ 独立词（'好'前后非中文/字母/数字，
-			// 避免 v14 '好'子串误伤：'不好'/'对得起'等任意位置命中）
 			const ctxTail = (sessionContext || "").slice(-120);
 			const confirmHabit = ADOPT_SHORT_CONFIRM.some((w) =>
 				new RegExp(`(^|[^\\u4e00-\\u9fa5a-zA-Z0-9])${w}($|[^\\u4e00-\\u9fa5a-zA-Z0-9])`).test(ctxTail),
@@ -880,6 +956,9 @@ function runBacktest(opts) {
 					topicJumpCandidates: topicJumpCandidates
 						? `若跳转最可能向：${topicJumpCandidates}`
 						: "",
+					painPointCandidates: painCands.candidates
+						? `追问/批判方向候选：${painCands.candidates}（${painCands.sourceNote}）`
+						: "",
 					thinkingProfile: String(thinkingProfile || "").slice(0, 100),
 					acceptPrior,
 					directCmdHint: String(directCmdHint || "").slice(0, 150),
@@ -893,8 +972,11 @@ function runBacktest(opts) {
 						metaJump.some((m) => m.type === "topic-jump")
 							? `${PREDICT_FRAME.slice(0, 170)}\n${PREDICT_FRAME_TOPIC_JUMP}`
 							: PREDICT_FRAME.slice(0, 170),
+						painCands.candidates
+							? `痛点候选（${painCands.sourceNote}）：${painCands.candidates}——追问/批判预测必须引用这些候选作为'最可能具体点'（Y 或 Z）`
+							: "",
 						PREDICT_FRAME_EFFECTIVENESS,
-					].join("\n").slice(0, 360),
+					].join("\n").slice(0, 460),
 					behaviorSwitch: behaviorSwitch.hit ? `${String(behaviorSwitch.switchType).slice(0, 60)}：${String(behaviorSwitch.evidence).slice(0, 100)}` : "",
 					priorUserReaction: `advSeen=${st.adv},guidSeen=${st.guid},acceptSeen=${st.pass},stage=${(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)}`,
 					sessionId: String(p.sessionId || "").split(/[\\\\/]/).pop().slice(0, 90),
@@ -1200,4 +1282,5 @@ module.exports = {
 	PREDICT_FRAME,
 	PREDICT_FRAME_TOPIC_JUMP,
 	buildTopicJumpCandidates,
+	painPointCandidates,
 };
