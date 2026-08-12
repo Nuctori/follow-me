@@ -876,3 +876,21 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 3. `demo.js`：16.5b 自检节——完成类产出触发 topic-jump、强批判抑制、产出自问抑制、无关产出不触发。
 
 **验证**：demo 全 PASS（topic-jump 4 项自检全过）；真实数据命中率 topicJumpHit=23/101（22.8%，完成类产出占比合理）。目标：v22 预测对完成类产出优先 guidance 方向（不硬猜具体话题）——8 个话题跳跃类 mis 至少修对一半（mis ≤10%）。
+
+## v23 话题跳跃 + 候选话题（方向 → 方向+具体候选）
+
+**动机**：v22（66.8/10.2%）mis 历史最低但 partially 60/88 占主导（方向对、话题不精确，mean 被拖低）；v18（69.5/14.8%）mean 高但 mis 高。v23 目标：合并两版本优势——topic-jump 命中时预测"方向 + 最可能的 1-2 个具体跳转候选"，judge partially→consistent 升 mean，同时保持 mis 低。
+
+**改动**：
+
+1. `src/backtest.js`：
+   - 新增 `buildTopicJumpCandidates(related, dominantTopics, n=5)`——从画像主导领域词（权重 3，如"代码(341)"→"代码"）+ relatedHistory producer 摘要中文 4-gram（噪音组合过滤：完成/进行/内容/相关/部分/已经/需要/可以/这个/一个 等）生成具体候选，top-n 逗号拼接；无来源返回空串；非字符串画像防御。
+   - `PREDICT_FRAME` v22 行升级：topic-jump 命中时**必须给出 1-2 个最可能的具体跳转候选**（格式"最可能为 X 或 Y"，X/Y 从 topicJumpCandidates 选取，带"基于用户历史 X 领域高频"依据）；topicJumpCandidates 为空时 guidance 方向兜底。
+   - `PREDICT_FRAME_TOPIC_JUMP` 升级：必须给 1-2 个具体候选（X/Y 具体话题词，如"新库调研""相关数据问题"），禁止泛泛。
+   - emitPredictInput：topic-jump 命中时计算 `topicJumpCandidates` 字段（"若跳转最可能向：…（用户历史高频话题域/相关历史主题）"）；predictFrame 重组（边界规则前 500 字符 + PREDICT_FRAME_TOPIC_JUMP 完整版，slice 1500——修复 PREDICT_FRAME 2771 字符过长导致 v22/v23 规则被 slice 截断的既有问题）。
+   - module.exports 增加 buildTopicJumpCandidates。
+2. `demo.js`：16.5c 自检节——候选非空且画像领域词在顶部、无来源返回空串、非字符串画像防御不抛错。
+
+**验证**：demo 全 PASS（16.5c 3 项自检全过）；真实 --predict：topic-jump 命中 21/101、21 行全含候选字段、predictFrame 含 v23 规则（"必须给出 1-2 个最可能的具体跳转候选"）+ 边界规则（"禁止复述"）；候选样本"审计, 测试, 会话, 代码, 数据"（领域词优先）。行大小 avg 4.2KB/max 5.0KB（目标内）。
+
+**目标**：v23 judge 轮 mean ≥69 且 mis ≤11%（合并 v18 mean 与 v22 mis 优势）。

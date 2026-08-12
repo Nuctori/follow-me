@@ -31,10 +31,50 @@ const PREDICT_FRAME = `预测边界规则（最高优先，违反即错位）：
 短接受识别（v11）：priorUserReaction/会话链显示用户有短确认习惯（'好'/'继续'/'，继续'）且当前产出无批判性关切时，accept/minor-change 置信可高于 acceptPrior 基线（用户短确认 = 放行，不应预测为追问）。
 行为切换命中时，预测必须落在切换后的行为模式上，不得沿用上一轮的行为模式。
 档案接受/委托条目三重门（v21，最高优先级）：档案中接受/委托类条目（长程自主委托/睡觉前长程委托声明/验收式短评 等）**仅作背景参考**，预测 accept 必须同时满足三重门——①强收口：产出完整可验收（验收清单全绿/CI 通过/无未决待办）；②无批判：产出无批判性关切未响应（测试覆盖/审计/优雅完备/精度/数学解 等关切已回应或产出不含此类主题）；③当前轮非问题语境：用户当前轮不是质问/追问/质疑语境（上下文无怎么/能否/为什么/吗/？等质问词）。三条件缺一 → 不得预测 accept，降为 guidance 或 partially-aligned 并暴露。
-话题跳跃优先规则（v22，topic-jump 命中且无强批判时最高优先）：producer 为完成/解决/调研结论/修复完成类（完成/修复/解决/结论/收尾/最终/交付/收官等）且无强批判（无明确否定、无'为什么'产出自问、无方法批判命中）→ 用户高概率跳向全新话题（新库发现/新数据问题/产品之问/新方向）——预测 guidance（'用户会追问或跳向新关切'方向）而非具体话题；可给 2-3 个候选跳转方向（从 relatedHistory 高频话题/领域画像生成），但绝不给出单一具体话题作硬预测；无法可靠生成候选方向时预测 guidance 方向即可（信息缺失，暴露兜底）。`;
+话题跳跃优先规则（v22，topic-jump 命中且无强批判时最高优先）：producer 为完成/解决/调研结论/修复完成类（完成/修复/解决/结论/收尾/最终/交付/收官等）且无强批判（无明确否定、无'为什么'产出自问、无方法批判命中）→ 用户高概率跳向全新话题（新库发现/新数据问题/产品之问/新方向）——预测 guidance（'用户会追问或跳向新关切'方向）并**必须给出 1-2 个最可能的具体跳转候选**（v23：格式'最可能为 X 或 Y'，X/Y 从 topicJumpCandidates 字段选取具体话题词，如'新库调研''相关数据问题'，带'基于用户历史 X 领域高频'依据）；绝不给出单一具体话题作硬预测；topicJumpCandidates 为空时预测 guidance 方向即可（信息缺失，暴露兜底）。`;
 
 /** v22：topic-jump 命中时的候选方向提示（并入 predictFrame，供 LLM 生成候选跳转方向） */
-const PREDICT_FRAME_TOPIC_JUMP = `话题跳跃候选方向（topic-jump 命中时参考）：若你能从 relatedHistory/会话链/领域画像识别用户可能跳向的高频话题域（如新库/工具发现、相关数据或功能问题、产品级之问、流程质问），列出 2-3 个候选（用"可能跳向"措辞）；否则只预测 guidance 方向（"用户会追问或跳向新关切"）并说明缺失信息。`;
+/** v23：topic-jump 命中时的候选话题提示（并入 predictFrame，供 LLM 生成具体跳转候选） */
+const PREDICT_FRAME_TOPIC_JUMP = `话题跳跃候选方向（topic-jump 命中时最高优先）：预测 guidance 方向的同时，必须给出 1-2 个最可能的具体跳转候选——格式："会跳向新关切，最可能为 X 或 Y（基于用户历史 X 领域高频）"；候选从 topicJumpCandidates 字段（用户历史高频话题域/相关历史主题）选取，X/Y 必须是具体话题词（如"新库调研""相关数据问题""流程质问"）而非泛泛描述；无法从候选识别具体话题时，预测 guidance 方向并说明缺失信息（暴露兜底）。`;
+
+/**
+ * v23：topic-jump 候选话题生成——从画像主导领域 + relatedHistory 主题提取具体跳转候选。
+ * 目的：v22 只预测"会跳向新关切"方向（partially 多、mean 低），候选让 judge 判 partially→consistent。
+ * @param {Array} related RAG 相关历史配对 [{producerSnippet,...}]
+ * @param {Array<string>} dominantTopics 画像主导领域词 ["代码(341)",...]
+ * @param {number} n 返回候选数
+ * @returns {string} 逗号分隔的具体话题候选（空串 = 无可识别候选）
+ */
+function buildTopicJumpCandidates(related, dominantTopics, n = 5) {
+	// 噪音 4-gram 过滤（无信息量组合，如"完成还原""进行内容"）
+	const NOISE_GRAM = /完成|进行|内容|相关|部分|已经|需要|可以|这个|一个|还有|然后|因为|所以|如果|虽然|全部|没有|这里|目前|当前|问题|方法/;
+	const freq = new Map();
+	const count = (w, weight = 1) => {
+		if (!w || w.length < 2) return;
+		freq.set(w, (freq.get(w) || 0) + weight);
+	};
+	// 1. 画像主导领域词（用户历史高频话题域，权重 3——画像覆盖跨会话高频）
+	for (const d of dominantTopics || []) {
+		if (typeof d !== "string") continue;
+		const word = d.replace(/\(\d+\)$/, "").trim();
+		count(word, 3);
+	}
+	// 2. relatedHistory producer 摘要中的中文 4-gram（当前场景具体主题信号，噪音组合跳过）
+	for (const r of related || []) {
+		const cjk = String(r.producerSnippet || "").replace(/[^\u4e00-\u9fff]/g, "");
+		if (cjk.length >= 4) {
+			for (let i = 0; i <= cjk.length - 4; i++) {
+				const g = cjk.slice(i, i + 4);
+				if (!NOISE_GRAM.test(g)) count(g, 1);
+			}
+		}
+	}
+	return [...freq.entries()]
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, n)
+		.map(([w]) => w)
+	.join(", ");
+}
 
 /** Wilson score 下界（95%） */
 function wilsonLower(p, n) {
@@ -708,6 +748,11 @@ function runBacktest(opts) {
 			// 采纳执行模式（v13：采纳习惯学习 + 阈值放宽——v12 分析 adoptExecHint 16/107 太保守，
 			// 用户'好，继续'/'列出了全部执行'类采纳+指令场景未识别；metaCritique 命中才阻止）
 			const metaJump = detectMetaJump(String(p.topic || ""), sessionContext || "");
+			// v23：topic-jump 候选话题（具体跳转候选——画像主导领域 + relatedHistory 主题；
+			// 让预测从"会跳向新关切"方向升级为"方向 + 最可能的具体话题"，judge partially→consistent）
+			const topicJumpCandidates = metaJump.some((m) => m.type === "topic-jump")
+				? buildTopicJumpCandidates(related, opts.userProfile && opts.userProfile.dominantTopics)
+				: "";
 			// v22：topic-jump 话题跳跃检测命中率统计（producer 为完成/解决/结论类且无强批判）
 			topicJumpStat.total += 1;
 			if (metaJump.some((m) => m.type === "topic-jump")) topicJumpStat.hit += 1;
@@ -777,8 +822,11 @@ function runBacktest(opts) {
 					infoComponents: info.components,
 					infoEvidence: String(info.evidence || "").slice(0, 120),
 					predictFrame: metaJump.some((m) => m.type === "topic-jump")
-						? (PREDICT_FRAME + "\n" + PREDICT_FRAME_TOPIC_JUMP).slice(0, 700)
+						? (PREDICT_FRAME.slice(0, 500) + "\n" + PREDICT_FRAME_TOPIC_JUMP).slice(0, 1500)
 						: PREDICT_FRAME.slice(0, 450),
+					topicJumpCandidates: topicJumpCandidates
+						? `若跳转最可能向：${topicJumpCandidates}（用户历史高频话题域/相关历史主题）`
+						: "",
 					thinkingProfile: String(thinkingProfile || "").slice(0, 200),
 					acceptPrior,
 					directCmdHint: String(directCmdHint || "").slice(0, 150),
@@ -1091,4 +1139,5 @@ module.exports = {
 	buildDimLayer,
 	PREDICT_FRAME,
 	PREDICT_FRAME_TOPIC_JUMP,
+	buildTopicJumpCandidates,
 };

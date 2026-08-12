@@ -28,6 +28,7 @@ const {
 	buildUserProfile,
 	summarizeUserProfile,
 	loadSemanticDimensions,
+	buildTopicJumpCandidates,
 } = require("./src/backtest");
 const { detectBehaviorSwitch } = require("./src/switchdetect");
 const { learnNaiveBayes, classify } = require("./src/classifier");
@@ -1065,6 +1066,28 @@ assert.ok(!tjWhy.some((x) => x.type === "topic-jump"), `产出自问质疑不触
 const tjNone = detectMetaJump("今天天气不错，周末出去走走。", "");
 assert.ok(!tjNone.some((x) => x.type === "topic-jump"), `无关产出不触发 topic-jump（got ${tjNone.map((x) => x.type).join("|")}）`);
 console.log(`PASS  topic-jump: done=${tjDone.some((x) => x.type === "topic-jump")} criticalSuppress=${!tjCritical.some((x) => x.type === "topic-jump")} whySuppress=${!tjWhy.some((x) => x.type === "topic-jump")} none=${!tjNone.some((x) => x.type === "topic-jump")}`);
+
+// ---------- 16.5c v23 topic-jump 候选话题（方向 + 最可能的具体跳转候选） ----------
+section("16.5c topic-jump 候选话题（v23）");
+// 画像主导领域 + relatedHistory 主题 → 具体候选（领域词优先）
+const tjCands = buildTopicJumpCandidates(
+	[
+		{ producerSnippet: "完成 pongo2 还原与 CI 对比，准备社区调研" },
+		{ producerSnippet: "tail 日志切换与 asyncDir 定位问题" },
+	],
+	["代码(341)", "审计(207)", "测试(133)"],
+	5,
+);
+assert.ok(typeof tjCands === "string" && tjCands.length > 0, `候选非空（got "${tjCands}"）`);
+assert.ok(/代码|审计|测试/.test(tjCands), `画像主导领域词在候选顶部（got "${tjCands}"）`);
+// 无画像无相关历史 → 空串（暴露兜底路径）
+const tjCandsEmpty = buildTopicJumpCandidates([], [], 5);
+assert.ok(tjCandsEmpty === "", `无来源时候选为空（got "${tjCandsEmpty}"）`);
+// 非字符串 dominantTopics 防御（不抛错）
+const tjCandsDefensive = buildTopicJumpCandidates([], [{ replace: () => null }], 3);
+assert.ok(typeof tjCandsDefensive === "string", `非字符串画像防御（got "${tjCandsDefensive}"）`);
+console.log(`PASS  topicJumpCandidates: cands="${tjCands}" empty=${tjCandsEmpty === ""} defensive=${typeof tjCandsDefensive === "string"}`);
+
 
 // ---------- 16.6 v12 采纳执行模式 + 元层类型细化 + 过度批判抑制 ----------
 section("16.6 采纳执行模式 + 元层细化（v12）");
