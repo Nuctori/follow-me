@@ -529,14 +529,14 @@ if (predictMode) {
 				}
 			}
 		}
-		// 行大小统计（瘦身监控：subagent 流中断源于行过大，目标 avg ≤4KB / max ≤5KB）
+		// 行大小统计（瘦身监控：subagent 流中断源于行过大，目标 avg ≤3KB / max ≤3.5KB）
 		if (fs.existsSync(predictInput)) {
 			const raw = fs.readFileSync(predictInput, "utf8");
 			const sizes = raw.split("\n").filter((l) => l.trim()).map((l) => l.length);
 			if (sizes.length > 0) {
 				const avg = Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length);
 				const mx = Math.max(...sizes);
-				console.error(`[predict] 行大小: 平均=${avg} 最大=${mx} (n=${sizes.length}，目标 avg≤4KB/max≤5KB)`);
+				console.error(`[predict] 行大小: 平均=${avg} 最大=${mx} (n=${sizes.length}，目标 avg≤3KB/max≤3.5KB)`);
 			}
 		}
 	}

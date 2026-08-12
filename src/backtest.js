@@ -17,7 +17,7 @@ const { activateDims } = require("./dimgraph");
 const { buildThinkingProfile, detectDirectCmd } = require("./calib");
 const { jumpChainMatch, loadJumpProfile, detectMetaJump, detectAdoptExec, detectContextJump, ADOPT_SHORT_CONFIRM, STRONG_CLOSE_WORDS } = require("./jumpchain");
 const { detectBehaviorSwitch } = require("./switchdetect");
-const { shouldStop, PREDICT_FRAME_EFFECTIVENESS } = require("./stopdetect");
+const { shouldStop, acceptanceChecksCovered, PREDICT_FRAME_EFFECTIVENESS } = require("./stopdetect");
 const { matchPhrases } = require("./phrases");
 const { loadSessionChain, summarizeSessionChain } = require("./chainify");
 /**
@@ -621,7 +621,6 @@ function runBacktest(opts) {
 	const sessState = new Map(); // sessionId -> {adv, guid, pass, idx}
 	const adoptExecStat = { hit: 0, total: 0 }; // v13：adoptExecHint 命中率统计（emitPredictInput）
 	const behaviorSwitchStat = { hit: 0, total: 0 }; // v17：行为切换检测命中率统计
-	const stopStat = { hit: 0, total: 0 }; // v25：停机判断命中率统计（该停就停——追问有效度①）
 	const topicJumpStat = { hit: 0, total: 0 }; // v22：topic-jump 话题跳跃检测命中率统计（emitPredictInput）
 	const judgeLines = [];
 	const unjudgeableIds = [];
@@ -700,12 +699,12 @@ function runBacktest(opts) {
 		// FR-22：会话交互风格上下文（本会话此前配对，含 unobservable 的真实用户回应；最多 3 个，producer/reply 各截断 150）
 		// 边界标注（预测错位修复）：明确这些是历史轮次（上一轮等），仅作风格参考；预测对象 = 当前 producer 本轮内容
 		const hist = sessPairs.get(p.sessionId) || [];
-		const histStart = Math.max(0, hist.length - 3);
+		const histStart = Math.max(0, hist.length - 2);
 		const sessionContext = hist
-			.slice(-3)
+			.slice(-2)
 			.map(
 				(h, i) =>
-					`[历史轮次 ${histStart + i + 1}（仅风格参考，勿复述）]\n[产出] ${String(h.topic || "").slice(0, 60)}\n[用户回应] ${String(h.reply || "").slice(0, 60)}`,
+					`[轮 ${histStart + i + 1} 仅参考]\n[产出] ${String(h.topic || "").slice(0, 50)}\n[回应] ${String(h.reply || "").slice(0, 50)}`,
 			)
 			.join("\n");
 		hist.push({ topic: p.topic, reply: p.reply });
@@ -833,61 +832,72 @@ function runBacktest(opts) {
 				opts.userProfile && opts.userProfile.critiqueProfile,
 				{ guidSeen: st.guid, acceptSeen: st.pass },
 			);
-			stopStat.total += 1;
-			if (stopRes.stop) stopStat.hit += 1;
+			// v26：验收检查点覆盖检测（用户收口前常驻检查：简单/优雅/完备/干净/收敛）——未覆盖 → 收口=接受+追加验收审计（minor）
+			const accChecks = acceptanceChecksCovered(String(p.topic || ""));
+			// v26：shouldStopHint 文本（独立计算，避免嵌套三元）——收口模式：预测 minor-change（接受+追加指令）
+			let shouldStopText = "";
+			if (stopRes.stop) {
+				const accNote = accChecks.covered
+					? "验收检查点已覆盖（简单/优雅/完备/干净/收敛）"
+					: `验收检查点未覆盖（${accChecks.missing.slice(0, 5).join("、")}）——追加验收审计的 minor`;
+				const priorNote =
+					opts.userProfile && opts.userProfile.reactionStats && opts.userProfile.reactionStats.acceptRate > 0.35
+						? "；用户历史纯收口倾向高，可预测 accept（置信≤0.35）"
+						: "；用户历史收口常伴随追加指令，纯 accept 需强证据";
+				shouldStopText = `该停（${String(stopRes.reason || "").slice(0, 40)}）→ 收口模式：预测 minor-change（接受+追加指令/验收审计）${accNote}${priorNote}`;
+			} else if (stopRes.parts.unresolved.length) {
+				shouldStopText = `未到停机：批判关切未响应（${stopRes.parts.unresolved.join("、")}）——追问应指向这些痛点方向`;
+			} else if (stopRes.parts.pending) {
+				shouldStopText = "未到停机：会话内连续追问未收口——预测用户继续追问/批判检查";
+			}
 			predictLines.push(
 				JSON.stringify({
 					id: pairId,
-					producer: String(p.topic || "").slice(0, 200),
+					producer: String(p.topic || "").slice(0, 180),
 					sessionContext: sessionContext || "",
-					sessionChain: String(sessionChain || "").slice(0, 200),
-					relatedChains: relatedChainParts.join("\n").slice(0, 250) || "",
+					sessionChain: String(sessionChain || "").slice(0, 130),
+					relatedChains: relatedChainParts.slice(0, 1).join("\n").slice(0, 130) || "",
 					relatedHistory: related.length
-						? related.slice(0, 2).map((r) => `[#$r.rank] 产出: $String(r.producerSnippet || "").slice(0, 80)\n  回应: $String(r.userReply || "").slice(0, 40)`).join("\n")
+						? related
+								.slice(0, 1)
+								.map((r) => `[#${r.rank}] 产出: ${String(r.producerSnippet || "").slice(0, 80)}\n  回应: ${String(r.userReply || "").slice(0, 40)}`)
+								.join("\n")
 						: "",
-					profile8L: String(profile8Summary || "").slice(0, 200),
-					dimLayer: JSON.stringify(dimLayerInfo).slice(0, 200),
-					jumpChains: JSON.stringify(jumpChains).slice(0, 200),
-					metaJump: JSON.stringify(metaJump).slice(0, 200),
+					profile8L: String(profile8Summary || "").slice(0, 160),
+					dimLayer: JSON.stringify(dimLayerInfo).slice(0, 110),
+					jumpChains: JSON.stringify(jumpChains).slice(0, 110),
+					metaJump: JSON.stringify(metaJump.slice(0, 2).map((m) => m.type)).slice(0, 60) +
+						JSON.stringify(metaJump.slice(0, 2).map((m) => String(m.chain || "").slice(0, 40))).slice(0, 50),
 					smokeTestHint: smokeTestHint
-						? `冒烟测试反馈（v24：产出为实现/修复/构建类 → 用户会测试产物并反馈发现的 bug/问题——预测 guidance/minor 方向，具体 bug 不可预测靠暴露）`
+						? `冒烟测试反馈（v24：实现/修复/构建类产出 → 用户测试产物并反馈 bug——预测 guidance/minor 方向）`
 						: "",
-					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行模式：$String(adoptExec.basis).slice(0, 150)` : "",
-					userModelSummary: String(userModelSummary || "").slice(0, 360),
-					profileSummary: String(structuredSummary || userModelSummary || "").slice(0, 260),
+					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行：${String(adoptExec.basis).slice(0, 120)}` : "",
+					userModelSummary: String(userModelSummary || "").slice(0, 240),
+					profileSummary: String(structuredSummary || userModelSummary || "").slice(0, 120),
 					infoScore: info.score,
 					infoComponents: info.components,
 					infoEvidence: String(info.evidence || "").slice(0, 120),
-					predictFrame: metaJump.some((m) => m.type === "topic-jump")
-						? (PREDICT_FRAME.slice(0, 500) + "\n" + PREDICT_FRAME_TOPIC_JUMP).slice(0, 1500)
-						: PREDICT_FRAME.slice(0, 450),
 					topicJumpCandidates: topicJumpCandidates
-						? `若跳转最可能向：$topicJumpCandidates（用户历史高频话题域/相关历史主题）`
+						? `若跳转最可能向：${topicJumpCandidates}`
 						: "",
-					thinkingProfile: String(thinkingProfile || "").slice(0, 200),
+					thinkingProfile: String(thinkingProfile || "").slice(0, 100),
 					acceptPrior,
 					directCmdHint: String(directCmdHint || "").slice(0, 150),
 					questionHint: String(questionHint || "").slice(0, 150),
 					contextJumpHint: String(contextJumpHintRef || "").slice(0, 150),
-					phraseHints: String(phraseHintsRef || "").slice(0, 150),
+					phraseHints: String(phraseHintsRef || "").slice(0, 90),
 					version: "v11-config",
-					strongClose: strongClose ? "强收口（明确完成信号）" : "",
-					shouldStopHint: stopRes.stop
-						? `该停（追问有效度①：${stopRes.reason}）——应预测收口（accept/minor-change），不得再追问（该停没停=低效追问）`
-						: stopRes.parts.unresolved.length
-							? `未到停机：批判关切未响应（${stopRes.parts.unresolved.join("、")}）——追问应指向这些痛点方向`
-							: stopRes.parts.pending
-								? "未到停机：会话内连续追问未收口——预测用户继续追问/批判检查"
-								: "",
+					strongClose: strongClose ? "强收口" : "",
+					shouldStopHint: shouldStopText,
 					predictFrame: [
 						metaJump.some((m) => m.type === "topic-jump")
-							? PREDICT_FRAME.slice(0, 500) + "\n" + PREDICT_FRAME_TOPIC_JUMP
-							: PREDICT_FRAME.slice(0, 450),
+							? `${PREDICT_FRAME.slice(0, 170)}\n${PREDICT_FRAME_TOPIC_JUMP}`
+							: PREDICT_FRAME.slice(0, 170),
 						PREDICT_FRAME_EFFECTIVENESS,
-					].join("\n").slice(0, 1500),
-					behaviorSwitch: behaviorSwitch.hit ? `${String(behaviorSwitch.switchType).slice(0, 60)}：${String(behaviorSwitch.evidence).slice(0, 110)}` : "",
-					priorUserReaction: `advSeen=$st.adv,guidSeen=$st.guid,acceptSeen=$st.pass,stage=$(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)`,
-					sessionId: p.sessionId,
+					].join("\n").slice(0, 360),
+					behaviorSwitch: behaviorSwitch.hit ? `${String(behaviorSwitch.switchType).slice(0, 60)}：${String(behaviorSwitch.evidence).slice(0, 100)}` : "",
+					priorUserReaction: `advSeen=${st.adv},guidSeen=${st.guid},acceptSeen=${st.pass},stage=${(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)}`,
+					sessionId: String(p.sessionId || "").split(/[\\\\/]/).pop().slice(0, 90),
 					ts: p.ts,
 				}),
 			);

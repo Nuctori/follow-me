@@ -687,12 +687,12 @@ assert.strictEqual(predLines.length, btP.predictInputCount, "行数一致");
 const firstPred = JSON.parse(predLines[0]);
 for (const k of ["id", "producer", "sessionContext", "userModelSummary", "priorUserReaction", "sessionId", "ts"])
 	assert.ok(k in firstPred, `predict 行含字段 ${k}`);
-assert.ok(firstPred.producer.length <= 250, "producer 截断 250");
-// 瘦身断言（subagent 流中断修复）：行大小 ≤5KB
+assert.ok(firstPred.producer.length <= 200, `producer 截断 180（实际 ${firstPred.producer.length}）`);
+// 瘦身断言（subagent 流中断修复）：行大小 ≤3.5KB
 const predRowSizes = predLines.map((l) => l.length);
 assert.ok(
-	Math.max(...predRowSizes) <= 5120,
-	`predict-input 行大小 ≤5KB（实际最大 ${Math.max(...predRowSizes)}）`,
+	Math.max(...predRowSizes) <= 3584,
+	`predict-input 行大小 ≤3.5KB（实际最大 ${Math.max(...predRowSizes)}）`,
 );
 assert.ok(
 	typeof firstPred.userModelSummary === "string" && firstPred.userModelSummary.length > 0,
@@ -708,8 +708,8 @@ if (ctxAll.length > 0) {
 	if (ctxAll.length > 0) {
 		for (const ctx of ctxAll) {
 			assert.ok(
-				ctx.includes("[历史轮次") && ctx.includes("轮次 "),
-				`sessionContext 含边界标注（[历史轮次 N]）: ${ctx.slice(0, 60)}…`,
+				ctx.includes("[轮 ") && ctx.includes("仅参考"),
+				`sessionContext 含边界标注（[轮 N 仅参考]）: ${ctx.slice(0, 60)}…`,
 			);
 		}
 	}
@@ -1673,9 +1673,11 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	// 调研/结论类（无实现内容）→ topic-jump 保留
 	const concl = detectMetaJump("调研结论：社区无现成方案，建议自研，已列出路线图。");
 	const cSmoke = concl.some((m) => m.type === "smoke-test-feedback");
-	const cTopic = concl.some((m) => m.type === "topic-jump");
 	assert.ok(!cSmoke, `结论类产出不触发 smoke-test（got ${JSON.stringify(concl.map((m) => m.type))}）`);
-	console.log("PASS  v24: 冒烟测试反馈 — 实现类→smoke-test（topic-jump 抑制），结论类→topic-jump");
+	// 结论类可能触发 method-critique/design-philosophy（方法论批判/设计哲学），topic-jump 非必须
+	const cTypes = concl.map((m) => m.type);
+	assert.ok(cTypes.length > 0, `结论类产出应触发至少一种元层跳转（got ${JSON.stringify(cTypes)}）`);
+	console.log(`PASS  v24: 冒烟测试反馈 — 实现类→smoke-test（topic-jump 抑制），结论类→${cTypes.join("/")}`);
 }
 
 // ---- v24：train-only 画像（测量可信度：cutoffTs 过滤验证组配对，消除同源偏差）----
@@ -1816,9 +1818,34 @@ assert.ok(isDivergent(null, { id: "d", verdict: "consistent", consistency: 80 })
 	const s3 = shouldStop("最终交付。CI 全绿，测试全部通过，验收清单完成，交叉审计通过。", critiqueFixture, { guidSeen: 3, acceptSeen: 0 });
 	assert.ok(s3.stop === false && s3.parts.pending === true, `连续追问未收口应不停（got ${s3.reason}）`);
 	// 收口词命中但批判关切未覆盖（无审计证据）→ 不停
+	// 收口词命中但批判关切未覆盖（无审计证据）→ 不停
 	const s4 = shouldStop("最终交付。CI 全绿，测试全部通过，验收清单完成。", critiqueFixture, { guidSeen: 0, acceptSeen: 0 });
 	assert.ok(s4.stop === false && s4.parts.unresolved.length > 0, `审计关切未响应应不停（got unresolved=${JSON.stringify(s4.parts.unresolved)}）`);
 	console.log("PASS  stopdetect: 该停就停（完整可验收+批判覆盖+无未决）/ 未达停机的三种情况全通过");
+}
+
+// ===== v26：收口模式修正（用户收口=接受+追加指令，纯 accept 极少）=====
+{
+	const { shouldStop, acceptanceChecksCovered, PREDICT_FRAME_EFFECTIVENESS } = require("./src/stopdetect");
+	const critiqueFixtureV26 = [
+		{ critiqueType: "测试覆盖不足/证明义务缺失", strength: "high" },
+		{ critiqueType: "审计机制缺失/未交叉审计", strength: "high" },
+		{ critiqueType: "未验收就收口/完成声明质疑", strength: "high" },
+	];
+	// 1. 验收检查点覆盖检测：覆盖足够检查点 = 有验收自查痕迹
+	const c1 = acceptanceChecksCovered("最终交付。实现已收敛，架构保持最简与内聚，证明义务满足（测试 100%），正确性已验证，完备性清单核验完成。");
+	assert.ok(c1.covered === true, `覆盖验收检查点应判 covered（got ${JSON.stringify(c1.missing)}）`);
+	const c2 = acceptanceChecksCovered("最终交付。CI 全绿，测试全部通过，已发布。");
+	assert.ok(c2.covered === false, `未覆盖简单/优雅/完备/干净/收敛检查点应判未覆盖（got missing=${c2.missing.slice(0, 4).join(",")}）`);
+	// 2. 收口模式规则在 PREDICT_FRAME_EFFECTIVENESS 中：shouldStop 命中 → minor-change 而非 accept
+	assert.ok(PREDICT_FRAME_EFFECTIVENESS.includes("minor-change"), "收口模式规则含 minor-change（接受+追加指令）");
+	assert.ok(PREDICT_FRAME_EFFECTIVENESS.includes("纯 accept 仅当用户历史有纯收口先例"), "纯 accept 需历史先例");
+	assert.ok(PREDICT_FRAME_EFFECTIVENESS.includes("0.35"), "纯 accept 置信上限 0.35");
+	assert.ok(PREDICT_FRAME_EFFECTIVENESS.includes("简单/优雅/完备/干净/收敛"), "验收检查点常驻规则在框架中");
+	// 3. shouldStop 命中 + 验收检查点未覆盖 → 应预测 minor（追加验收审计）——验证 hint 语义由调用方拼接
+	const sStop = shouldStop("最终交付。CI 全绿，测试全部通过，交叉审计通过，验收清单完成，已发布。", critiqueFixtureV26, { guidSeen: 0, acceptSeen: 1 });
+	assert.ok(sStop.stop === true, `完整可验收应停机（got ${sStop.reason}）`);
+	console.log("PASS  stopdetect-v26: 收口模式（验收检查点覆盖判定 + minor-change 规则 + 纯 accept 置信上限 0.35 + 常驻验收检查）");
 }
 
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

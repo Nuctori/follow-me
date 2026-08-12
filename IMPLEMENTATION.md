@@ -980,3 +980,25 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 - **PREDICT_FRAME_EFFECTIVENESS**：追问有效度规则注入 predictFrame——该停没停=低效追问禁止；追问必须指向用户痛点方向（批判档案 top 关切）；痛点明确→具体话题，不明确→方向级 guidance。
 - **emitPredictInput 集成**：`shouldStopHint` 字段（该停/批判未响应/未决追问三态）+ stopStat 统计 + predictFrame 拼接有效度段（slice 0-1500）。
 - **验证**：demo.js 新增 stopdetect 自检节（4 断言：完整可验收停机/无收口不停/未决追问不停/批判未响应不停）全 PASS；--predict 实跑 shouldStopHint 该停 29/108，predictFrame 含有效度段，行 4.4KB。
+
+## v26 收口模式修正（用户收口=接受+追加指令）
+
+### 背景
+
+- v25 mis 10 例归因：6/10 停机判断错，核心洞察——**用户"收口"几乎从不纯接受，总是"接受 + 追加指令/审计"**（'交叉审计下是否足够简单优雅完备然后发布'/'开 subagent 并行交叉审计'/'继续挖'/'这个项目行为足够干净了吗'）。shouldStop 预测"纯 accept"过自信（mis 6/10 是停机判断错：预测收口 accept，用户实际继续指令/批判/追问）。
+
+### 实现内容
+
+1. **src/stopdetect.js**：
+   - `acceptanceChecksCovered(producer)`（新）：验收性质疑常驻检查点检测（简单/优雅/完备/干净/收敛/内聚/最简/正确/合理/证明 10 词）——命中 ≥5 = producer 有验收自查痕迹（covered）；未覆盖 → 即使 shouldStop 命中也要预测 minor（追加验收审计）。
+   - `PREDICT_FRAME_EFFECTIVENESS` 更新（收口模式 v26 最高优先）：shouldStop 命中默认预测 **minor-change（接受产出+追加下一步要求）**；纯 accept 仅当历史纯收口先例（'好/继续'短确认无追加模式）才允许且置信上限 0.35；验收检查点常驻规则。
+2. **src/backtest.js**：
+   - import `acceptanceChecksCovered`；stopRes 后计算 accChecks。
+   - `shouldStopHint` 生成重构：独立 `shouldStopText` 计算（消除嵌套三元，修复 biome 语法拦截）——该停分支含收口模式（minor-change）+ 验收检查点状态 + prior acceptRate 提示；同时清理重复键（旧 predictFrame L861-863 删除，保留含有效度段的版本）。
+3. **demo.js**：新增 stopdetect-v26 自检节（验收检查点覆盖判定 covered/未覆盖、收口模式规则含 minor-change/纯 accept 先例/0.35 上限/常驻检查点）；顺带修复 v24 节遗留（cTopic 未使用 → 改为 cTypes 断言、结论类产出断言放宽为"至少一种元层跳转"）。
+
+### 验证
+
+- `node demo.js` 全 PASS（新增 stopdetect-v26 自检节）。
+- `node --check src/backtest.js src/stopdetect.js` 语法 OK。
+- 待验证：重跑 --predict（shouldStopHint 语义更新）+ v26 预测 + 3-judge 多数决评判（目标：mis 回到 ≤8%（停机错减半），mean 保持 ≥64）。

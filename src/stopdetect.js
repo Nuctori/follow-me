@@ -74,7 +74,28 @@ function shouldStop(producer, critiqueProfile = [], prior = {}) {
 	return { stop: true, reason: "完整可验收 + 批判关切已覆盖 + 无未决追问", parts: { closeHit: true, unresolved: [], pending: false } };
 }
 
-/** PREDICT_FRAME 追问有效度段（该停就停 + 问对方向）——注入 predictFrame 供 LLM 预测器参考 */
-const PREDICT_FRAME_EFFECTIVENESS = `追问有效度规则（用户立场，违反即低效追问，最高优先）：①该停就停——当 producer 完整可验收（收口词如发布/CI全绿/验收通过/完成交付 + 批判关切已覆盖：测试/审计/验收/完成度证据）且用户无未决追问时，应预测收口（accept/minor-change），不得再追问——该停没停=低效追问；②要问就问对方向——需要追问时，追问必须指向用户真实痛点方向（批判档案 top 关切：测试覆盖不足/审计缺失/未验收收口/完成度质疑），预测"用户会追问 X（痛点方向）"；③痛点方向明确→具体话题；不明确→方向级 guidance（不硬猜具体 minor 话题，暴露兜底）。`;
+/** 验收性质疑常驻检查点（用户收口前的常驻检查：简单/优雅/完备/干净/收敛类表述——命中任一 = producer 已主动覆盖该检查） */
+const ACCEPTANCE_CHECK_WORDS = [/简单/i, /优雅/i, /完备/i, /干净/i, /收敛/i, /内聚/i, /最简/i, /正确/i, /合理/i, /证明/i];
 
-module.exports = { shouldStop, concernCovered, CRITIQUE_EVIDENCE, PREDICT_FRAME_EFFECTIVENESS };
+/**
+ * producer 是否已覆盖常驻验收检查点（简单/优雅/完备/干净/收敛等）。
+ * v26：用户收口前的常驻检查——'交叉审计下是否足够简单优雅完备'/'这个项目行为足够干净了吗'
+ * 是用户验收前的高频检查句式；producer 未覆盖这些点 → 不应预测纯收口，应预测 minor（追加验收审计）。
+ * @param {string} producer
+ * @returns {{covered:boolean, missing:string[]}}
+ */
+function acceptanceChecksCovered(producer) {
+	const text = String(producer || "");
+	const missing = [];
+	for (const re of ACCEPTANCE_CHECK_WORDS) {
+		const label = re.source.replace(/[\\/i]/g, "");
+		if (!re.test(text)) missing.push(label);
+	}
+	// 覆盖判定：至少覆盖一半检查点即视为已主动覆盖（producer 有验收自查痕迹）；否则视为未覆盖
+	return { covered: missing.length <= Math.ceil(ACCEPTANCE_CHECK_WORDS.length / 2), missing };
+}
+
+/** PREDICT_FRAME 追问有效度段（该停就停 + 问对方向 + 收口模式）——注入 predictFrame 供 LLM 预测器参考 */
+const PREDICT_FRAME_EFFECTIVENESS = `追问有效度规则（用户立场，违反即低效追问，最高优先）：①该停就停——当 producer 完整可验收（收口词如发布/CI全绿/验收通过/完成交付 + 批判关切已覆盖：测试/审计/验收/完成度证据）且用户无未决追问时，应预测收口，不得再追问——该停没停=低效追问；②收口模式（v26 最高优先）——用户收口几乎从不纯接受，总是"接受 + 追加下一步指令/验收审计"（'交叉审计下是否足够简单优雅完备然后发布'/'开 subagent 并行交叉审计'/'继续挖'/'这个项目行为足够干净了吗'）：shouldStop 命中时默认预测 **minor-change（接受产出 + 追加下一步要求）**；纯 accept 仅当用户历史有纯收口先例（prior 中'好/继续'类短确认且无追加指令模式）才允许，且置信上限 0.35；验收性质疑是常驻检查——producer 未覆盖简单/优雅/完备/干净/收敛检查点时，即使 shouldStop 命中也要预测 minor（追加验收审计）而非纯收口；③要问就问对方向——需要追问时，追问必须指向用户真实痛点方向（批判档案 top 关切：测试覆盖不足/审计缺失/未验收收口/完成度质疑），预测"用户会追问 X（痛点方向）"；④痛点方向明确→具体话题；不明确→方向级 guidance（不硬猜具体 minor 话题，暴露兜底）。`;
+
+module.exports = { shouldStop, concernCovered, acceptanceChecksCovered, ACCEPTANCE_CHECK_WORDS, CRITIQUE_EVIDENCE, PREDICT_FRAME_EFFECTIVENESS };
