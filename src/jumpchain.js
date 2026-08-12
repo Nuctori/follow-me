@@ -42,7 +42,19 @@ const META_JUMP_RULES = [
 		anyKeywords: ["subagent", "中断", "查看", "界面", "操作", "如何", "怎么", "控制", "翻页", "tail"],
 		chain: "涉及工具/操作语境 → 用户转向工具使用疑问（中断/查看/控制/翻页）",
 	},
+	{
+		type: "topic-jump",
+		produceKeywords: ["完成", "修复", "解决", "结论", "收尾", "最终", "已实现", "验证通过", "全部完成", "交付", "收官"],
+		chain: "产出为完成/解决/调研结论类且无强批判 → 用户高概率跳向全新话题（新库发现/新数据问题/产品之问/新方向），预测 guidance 方向（会跳向新关切）而非具体追问（v22：v18 mis 8/12 是话题跳跃——用户从当前 topic 的追问/批判跳到全新主题）",
+	},
 ];
+
+/**
+ * topic-jump 的批判抑制词表（无强批判才触发话题跳跃）：
+ * 复用 ADOPT_HARD_CRITICAL 的确定性词，去掉'别/不要/不用'等子串易误伤词（v14 教训），
+ * 叠加 producer 自问质疑（为什么/为何——产出自身在质疑时用户先回应质疑而非跳转）。
+ */
+const TOPIC_JUMP_CRITICAL = ["质疑", "批判", "不对", "不是", "拍脑袋", "没道理", "胡说", "乱来", "拒绝", "反对"];
 
 /** 短执行/状态更新类产出（过度批判抑制：非设计/方案类 + 短文本 → 用户倾向短确认/放行，不触发 method-critique） */
 function isShortExecProducer(text) {
@@ -68,6 +80,13 @@ function detectMetaJump(producer, sessionContext = "") {
 	for (const rule of META_JUMP_RULES) {
 		// 过度批判抑制（v12）：短执行/状态更新类产出 → 用户短确认习惯优先，不触发 method-critique
 		if (rule.type === "method-critique" && shortExec) continue;
+		// v22：topic-jump 需无强批判——用户先批判（方法/设计批判已命中、明确否定、产出自问质疑）时不触发话题跳跃
+		if (rule.type === "topic-jump") {
+			const hasCritique = hits.some((h) => h.type === "method-critique" || h.type === "design-philosophy");
+			const hardCritical = TOPIC_JUMP_CRITICAL.some((w) => text.includes(w));
+			const producerCritical = /(为什么|为何)/.test(text);
+			if (hasCritique || hardCritical || producerCritical) continue;
+		}
 		let hit = false;
 		for (const kw of rule.produceKeywords || []) {
 			if (kw && text.includes(kw)) { hit = true; break; }

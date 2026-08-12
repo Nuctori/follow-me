@@ -30,7 +30,11 @@ const PREDICT_FRAME = `预测边界规则（最高优先，违反即错位）：
 方向优先规则（v11）：无法可靠预测具体话题时（信息不足 infoScore low、或元层跳转风险高），预测 guidance（'用户会追问或转向新关切'）方向即可——不要硬猜具体 minor 修改话题（v10 教训：26 例 misaligned 中过半是'猜具体话题 vs 用户实际跳转'）；具体话题预测仅在 infoScore mid/high 且相关历史（relatedHistory）强相关时输出。
 短接受识别（v11）：priorUserReaction/会话链显示用户有短确认习惯（'好'/'继续'/'，继续'）且当前产出无批判性关切时，accept/minor-change 置信可高于 acceptPrior 基线（用户短确认 = 放行，不应预测为追问）。
 行为切换命中时，预测必须落在切换后的行为模式上，不得沿用上一轮的行为模式。
-档案接受/委托条目三重门（v21，最高优先级）：档案中接受/委托类条目（长程自主委托/睡觉前长程委托声明/验收式短评 等）**仅作背景参考**，预测 accept 必须同时满足三重门——①强收口：产出完整可验收（验收清单全绿/CI 通过/无未决待办）；②无批判：产出无批判性关切未响应（测试覆盖/审计/优雅完备/精度/数学解 等关切已回应或产出不含此类主题）；③当前轮非问题语境：用户当前轮不是质问/追问/质疑语境（上下文无怎么/能否/为什么/吗/？等质问词）。三条件缺一 → 不得预测 accept，降为 guidance 或 partially-aligned 并暴露。`;
+档案接受/委托条目三重门（v21，最高优先级）：档案中接受/委托类条目（长程自主委托/睡觉前长程委托声明/验收式短评 等）**仅作背景参考**，预测 accept 必须同时满足三重门——①强收口：产出完整可验收（验收清单全绿/CI 通过/无未决待办）；②无批判：产出无批判性关切未响应（测试覆盖/审计/优雅完备/精度/数学解 等关切已回应或产出不含此类主题）；③当前轮非问题语境：用户当前轮不是质问/追问/质疑语境（上下文无怎么/能否/为什么/吗/？等质问词）。三条件缺一 → 不得预测 accept，降为 guidance 或 partially-aligned 并暴露。
+话题跳跃优先规则（v22，topic-jump 命中且无强批判时最高优先）：producer 为完成/解决/调研结论/修复完成类（完成/修复/解决/结论/收尾/最终/交付/收官等）且无强批判（无明确否定、无'为什么'产出自问、无方法批判命中）→ 用户高概率跳向全新话题（新库发现/新数据问题/产品之问/新方向）——预测 guidance（'用户会追问或跳向新关切'方向）而非具体话题；可给 2-3 个候选跳转方向（从 relatedHistory 高频话题/领域画像生成），但绝不给出单一具体话题作硬预测；无法可靠生成候选方向时预测 guidance 方向即可（信息缺失，暴露兜底）。`;
+
+/** v22：topic-jump 命中时的候选方向提示（并入 predictFrame，供 LLM 生成候选跳转方向） */
+const PREDICT_FRAME_TOPIC_JUMP = `话题跳跃候选方向（topic-jump 命中时参考）：若你能从 relatedHistory/会话链/领域画像识别用户可能跳向的高频话题域（如新库/工具发现、相关数据或功能问题、产品级之问、流程质问），列出 2-3 个候选（用"可能跳向"措辞）；否则只预测 guidance 方向（"用户会追问或跳向新关切"）并说明缺失信息。`;
 
 /** Wilson score 下界（95%） */
 function wilsonLower(p, n) {
@@ -555,6 +559,7 @@ function runBacktest(opts) {
 	const sessState = new Map(); // sessionId -> {adv, guid, pass, idx}
 	const adoptExecStat = { hit: 0, total: 0 }; // v13：adoptExecHint 命中率统计（emitPredictInput）
 	const behaviorSwitchStat = { hit: 0, total: 0 }; // v17：行为切换检测命中率统计
+	const topicJumpStat = { hit: 0, total: 0 }; // v22：topic-jump 话题跳跃检测命中率统计（emitPredictInput）
 	const judgeLines = [];
 	const unjudgeableIds = [];
 	let judgeId = 0;
@@ -703,6 +708,9 @@ function runBacktest(opts) {
 			// 采纳执行模式（v13：采纳习惯学习 + 阈值放宽——v12 分析 adoptExecHint 16/107 太保守，
 			// 用户'好，继续'/'列出了全部执行'类采纳+指令场景未识别；metaCritique 命中才阻止）
 			const metaJump = detectMetaJump(String(p.topic || ""), sessionContext || "");
+			// v22：topic-jump 话题跳跃检测命中率统计（producer 为完成/解决/结论类且无强批判）
+			topicJumpStat.total += 1;
+			if (metaJump.some((m) => m.type === "topic-jump")) topicJumpStat.hit += 1;
 			// v15：短确认习惯检测收紧——近因（会话上下文最后 120 字符）+ 独立词（'好'前后非中文/字母/数字，
 			// 避免 v14 '好'子串误伤：'不好'/'对得起'等任意位置命中）
 			const ctxTail = (sessionContext || "").slice(-120);
@@ -768,7 +776,9 @@ function runBacktest(opts) {
 					infoScore: info.score,
 					infoComponents: info.components,
 					infoEvidence: String(info.evidence || "").slice(0, 120),
-					predictFrame: PREDICT_FRAME.slice(0, 450),
+					predictFrame: metaJump.some((m) => m.type === "topic-jump")
+						? (PREDICT_FRAME + "\n" + PREDICT_FRAME_TOPIC_JUMP).slice(0, 700)
+						: PREDICT_FRAME.slice(0, 450),
 					thinkingProfile: String(thinkingProfile || "").slice(0, 200),
 					acceptPrior,
 					directCmdHint: String(directCmdHint || "").slice(0, 150),
@@ -917,6 +927,9 @@ function runBacktest(opts) {
 		// v17：行为切换检测命中率统计（emitPredictInput 时）
 		behaviorSwitchHit: opts.emitPredictInput ? behaviorSwitchStat.hit : 0,
 		behaviorSwitchTotal: opts.emitPredictInput ? behaviorSwitchStat.total : 0,
+		// v22：topic-jump 话题跳跃检测命中率统计（emitPredictInput 时）
+		topicJumpHit: opts.emitPredictInput ? topicJumpStat.hit : 0,
+		topicJumpTotal: opts.emitPredictInput ? topicJumpStat.total : 0,
 	};
 }
 
@@ -1077,4 +1090,5 @@ module.exports = {
 	loadDimGraphLayers,
 	buildDimLayer,
 	PREDICT_FRAME,
+	PREDICT_FRAME_TOPIC_JUMP,
 };

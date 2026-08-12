@@ -1050,6 +1050,22 @@ const mjNone = detectMetaJump("今天天气不错，周末出去走走。", "");
 assert.ok(mjNone.length === 0, `无关产出不触发元层跳转（got ${mjNone.map((x) => x.type).join("|")}）`);
 console.log(`PASS  metaJump: design→[${mjDesign.map((x) => x.type).join("|")}] blocked→[${mjBlocked.map((x) => x.type).join("|")}] done→[${mjDone.map((x) => x.type).join("|")}] none=${mjNone.length}`);
 
+// ---------- 16.5b v22 话题跳跃检测（topic-jump：完成/解决/结论类产出 + 无强批判） ----------
+section("16.5b 话题跳跃检测（topic-jump，v22）");
+// 完成/解决类产出 + 无批判 → topic-jump 命中
+const tjDone = detectMetaJump("完成。修复已解决，验证通过，最终交付总结：全部收尾，清单如下。", "");
+assert.ok(tjDone.some((x) => x.type === "topic-jump"), `完成/解决类产出触发 topic-jump（got ${tjDone.map((x) => x.type).join("|")}）`);
+// 完成类产出 + 强批判（明确否定）→ topic-jump 不命中（先批判不跳转）
+const tjCritical = detectMetaJump("完成修复，但这个方法不对，方案被拒绝，拍脑袋不可行。", "");
+assert.ok(!tjCritical.some((x) => x.type === "topic-jump"), `含强批判不触发 topic-jump（got ${tjCritical.map((x) => x.type).join("|")}）`);
+// 完成类产出 + 产出自问（为什么）→ 不命中（用户先回应质疑）
+const tjWhy = detectMetaJump("完成。但为什么只修复了部分问题？为何 CI 仍失败。", "");
+assert.ok(!tjWhy.some((x) => x.type === "topic-jump"), `产出自问质疑不触发 topic-jump（got ${tjWhy.map((x) => x.type).join("|")}）`);
+// 无关产出 → 不命中
+const tjNone = detectMetaJump("今天天气不错，周末出去走走。", "");
+assert.ok(!tjNone.some((x) => x.type === "topic-jump"), `无关产出不触发 topic-jump（got ${tjNone.map((x) => x.type).join("|")}）`);
+console.log(`PASS  topic-jump: done=${tjDone.some((x) => x.type === "topic-jump")} criticalSuppress=${!tjCritical.some((x) => x.type === "topic-jump")} whySuppress=${!tjWhy.some((x) => x.type === "topic-jump")} none=${!tjNone.some((x) => x.type === "topic-jump")}`);
+
 // ---------- 16.6 v12 采纳执行模式 + 元层类型细化 + 过度批判抑制 ----------
 section("16.6 采纳执行模式 + 元层细化（v12）");
 const { detectAdoptExec } = require("./src/jumpchain");

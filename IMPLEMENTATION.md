@@ -864,3 +864,15 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 5. demo.js 新增 v21 自检节（帧含三重门、接受/委托降级、新知识升级断言）。
 
 **验证**：demo 全 PASS（v21 档案平衡三重门自检通过）。预期效果：v21 预测在保留新档案知识（数学层/数据清洗/维度推导）的同时，不再因委托类条目过度预测 accept——目标超过或持平 v18（69.5/14.8%）。
+
+## v22 话题跳跃增强（topic-jump）
+
+**动机**：v18 mis 12 例主线程分析——8/12 是"话题跳跃"：用户从当前 topic 的追问/批判跳到全新主题（新库发现'Debtmap'、新数据问题'坐标合并/酒店定位'、产品之问'两个地图控件'、'DAG 编排之问'）。v11 metaJump 只覆盖元层跳跃（批判/流程/工具/新指令/设计哲学），漏了话题跳跃。
+
+**改动**：
+
+1. `src/jumpchain.js`：META_JUMP_RULES 新增 `topic-jump` 规则（produceKeywords: 完成/修复/解决/结论/收尾/最终/已实现/验证通过/全部完成/交付/收官）；detectMetaJump 对 topic-jump 叠加"无强批判"条件（TOPIC_JUMP_CRITICAL 明确否定词 + '为什么/为何'产出自问 + method-critique/design-philosophy 已命中 → 不触发）；TOPIC_JUMP_CRITICAL 用确定性词表（去 '别/不要/不用' 子串易误伤词，v14 教训）。
+2. `src/backtest.js`：PREDICT_FRAME 追加"话题跳跃优先规则（v22）"——topic-jump 命中时预测 guidance 方向（'会追问或跳向新关切'）而非具体话题，可给 2-3 个候选跳转方向（relatedHistory/领域画像生成）但不给单一具体话题硬预测；新增 `PREDICT_FRAME_TOPIC_JUMP` 常量（候选方向提示，命中时并入 predictFrame）；emitPredictInput 加 topicJumpStat 统计（hit/total），返回 topicJumpHit/topicJumpTotal；导出 PREDICT_FRAME_TOPIC_JUMP。
+3. `demo.js`：16.5b 自检节——完成类产出触发 topic-jump、强批判抑制、产出自问抑制、无关产出不触发。
+
+**验证**：demo 全 PASS（topic-jump 4 项自检全过）；真实数据命中率 topicJumpHit=23/101（22.8%，完成类产出占比合理）。目标：v22 预测对完成类产出优先 guidance 方向（不硬猜具体话题）——8 个话题跳跃类 mis 至少修对一半（mis ≤10%）。
