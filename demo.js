@@ -1437,6 +1437,39 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	console.log(`PASS  buildUserProfile 清洗接线: steering 排除（clean=${prof.cleanInfo.clean}/${prof.cleanInfo.total}，counts=${JSON.stringify(prof.cleanInfo.counts)}），skipClean 保留 raw=${rawProf.pairCount}`);
 }
 
+// ---- 扩训练数据（GIGO 修复：unobservable 用户表达不丢弃）----
+{
+	const { extractQAPairs } = require("./src/extractor");
+	const { cleanPairs } = require("./src/dataclean");
+	const fsx = require("fs");
+	const pathx = require("path");
+	const tdir = fsx.mkdtempSync(pathx.join(require("os").tmpdir(), "lantern-unobs-fixture-"));
+	const sdir = pathx.join(tdir, "s1");
+	fsx.mkdirSync(sdir, { recursive: true });
+	// 用户回复"原来如此，我明白了"：正则标签标不出（非 accept 词/非追问词）→ unobservable
+	const lines = [
+		{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "产出A" }], timestamp: 2 }, timestamp: "2026-08-01T00:00:01Z" },
+		{ type: "message", message: { role: "user", content: [{ type: "text", text: "原来如此，我明白了" }], timestamp: 3 }, timestamp: "2026-08-01T00:00:02Z" },
+		{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "产出B" }], timestamp: 4 }, timestamp: "2026-08-01T00:00:03Z" },
+		{ type: "message", message: { role: "user", content: [{ type: "text", text: "好，继续" }], timestamp: 5 }, timestamp: "2026-08-01T00:00:04Z" },
+	];
+	fsx.writeFileSync(pathx.join(sdir, "session.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+	const defaultPairs = extractQAPairs(pathx.join(sdir, "session.jsonl"), "s1"); // 默认过滤 unobservable
+	const extPairs = extractQAPairs(pathx.join(sdir, "session.jsonl"), "s1", { includeUnobservable: true });
+	const unobs = extPairs.pairs.filter((p) => p.label === "unobservable");
+	assert.ok(defaultPairs.pairs.every((p) => p.label !== "unobservable"), "默认模式 unobservable 被过滤");
+	assert.strictEqual(unobs.length, 1, `includeUnobservable 保留 unobservable 配对（got ${unobs.length}）`);
+	assert.strictEqual(unobs[0].reply, "原来如此，我明白了", "unobservable 配对 reply 原文保留");
+	assert.strictEqual(unobs[0].cleaned, "unobservable", "unobservable 配对 cleaned=unobservable");
+	// 画像路径：unobservable 表达进入 clean 子集（有文本、非 steering → cleanPairs 判 clean）
+	const { buildUserProfile } = require("./src/backtest");
+	const prof = buildUserProfile(sdir, { includeNested: true });
+	assert.strictEqual(prof.cleanInfo.total, 2, `画像来源含 unobservable（total=${prof.cleanInfo.total}，1 常规 + 1 unobservable）`);
+	assert.strictEqual(prof.cleanInfo.clean, 2, `unobservable 文本非 steering → clean（clean=${prof.cleanInfo.clean}）`);
+	fsx.rmSync(tdir, { recursive: true, force: true });
+	console.log(`PASS  扩训练数据: includeUnobservable 保留 unobservable（ext=${extPairs.pairs.length} vs 默认=${defaultPairs.pairs.length}，画像 total=${prof.cleanInfo.total}）`);
+}
+
 // ── 生产就绪补全（Q-06a/Q-07/Q-12/Q-14 + 在线循环冒烟）──
 {
 	const { Lantern } = require("./src/index");

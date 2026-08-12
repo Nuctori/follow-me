@@ -68,6 +68,7 @@ const VALID_CATEGORIES = new Set(Object.keys(CATEGORY_TO_LABEL));
  */
 function collectQAPairs(sessionsDir, sessionIdOf, opts = {}) {
 	const includeNested = opts.includeNested !== false;
+	const includeUnobservable = !!opts.includeUnobservable;
 	const all = [];
 	let badTotal = 0;
 	const seen = new Set(); // 全局消息 id 去重（不绑 sessionId：resume 重复序列化在不同文件，sessionId 不同）
@@ -91,7 +92,7 @@ function collectQAPairs(sessionsDir, sessionIdOf, opts = {}) {
 			const fp = path.join(dir, ent.name);
 			if (ent.isFile() && ent.name.endsWith(".jsonl")) {
 				const layer = depth === 0 ? "root" : depth === 1 ? "topLevel" : "nested";
-				const { pairs, badLines } = extractQAPairs(fp, sessionIdOf ? sessionIdOf(fp) : fp);
+				const { pairs, badLines } = extractQAPairs(fp, sessionIdOf ? sessionIdOf(fp) : fp, { includeUnobservable });
 				for (const q of pairs) push(q, layer);
 				badTotal += badLines.length;
 			} else if (ent.isDirectory() && includeNested) {
@@ -116,6 +117,7 @@ function collectQAPairs(sessionsDir, sessionIdOf, opts = {}) {
 function buildUserProfile(sessionsDir, opts = {}) {
 	const { pairs, badTotal } = collectQAPairs(sessionsDir, null, {
 		includeNested: opts.includeNested !== false,
+		includeUnobservable: opts.includeUnobservable !== false, // 画像构建默认用全部配对（含 unobservable 用户表达——扩训练数据）
 	});
 	// 数据清洗（用户决策：98% 建立在数据正确清洗后，避免垃圾进垃圾出）
 	// 默认清洗：仅 clean 配对参与画像/反应统计/维度构建；opts.skipClean=true 可跳过。

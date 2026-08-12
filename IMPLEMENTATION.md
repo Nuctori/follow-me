@@ -798,3 +798,20 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 **验证**：node demo.js 全 PASS（含 v17 节）。真实数据 107 对：behaviorSwitch 命中 66/107（accept-to-critique 25、blocked-query 30、sleep-delegate 11；question-to-accept 需 guidSeen≥2 场景较少）。
 
 **待办**：父代理重跑预测 v17 + 锚点协议 judge，对比稳定基线 58.6/21.3%。
+
+## 扩训练数据（保留 unobservable，用户决策：扩训练数据然后清洗）
+
+**问题**：extractQAPairs 丢弃 unobservable 配对（正则标签标不出的用户回应）——910 jsonl 全含用户消息但只提取 534 配对。
+
+**修复**：
+
+- `extractQAPairs(sessionFile, sessionId, opts)` 新增 `includeUnobservable` 选项（默认 false 保持评估兼容；true 时 unobservable 配对保留，label/cleaned='unobservable'，reply 原文保留）
+- 画像路径（buildUserProfile/cleanAllSessions/chainify）默认 `includeUnobservable=true`——画像/反应统计/维度/会话链用全部用户表达
+- 评估路径（回测 test 组机械比对）保持过滤（unobservable 不参与标签比对）
+
+**效果（真实数据实测）**：
+
+- 910 jsonl → 评估配对 534 vs 画像来源 **995**（+461 unobservable 用户表达，画像数据量 +86%）
+- 画像来源 clean 979（cleanRate 0.984，排除 steering 16）
+
+**验证**：demo.js 新增自检（includeUnobservable=true 保留 unobservable 配对 + reply 原文 + cleaned 标记 + 画像 clean 子集含 unobservable 文本），全 PASS。

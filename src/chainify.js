@@ -121,7 +121,7 @@ function slicePair(cur) {
  * @returns {{sessionId, qaCount, segmentCount, segments, badLines, abstracted:false}}
  */
 function buildSessionChain(sessionFile, sessionId) {
-	const { pairs, badLines } = extractQAPairs(sessionFile, sessionId);
+	const { pairs, badLines } = extractQAPairs(sessionFile, sessionId, { includeUnobservable: true }); // 扩训练数据：链含 unobservable 用户表达
 	const segments = segmentPairs(pairs);
 	return {
 		sessionId,

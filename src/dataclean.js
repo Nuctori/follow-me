@@ -63,6 +63,7 @@ function cleanAllSessions(sessionsDir, opts = {}) {
   const { collectQAPairs } = require("./backtest");
   const { pairs, badTotal, layerCounts } = collectQAPairs(sessionsDir, null, {
     includeNested: opts.includeNested !== false,
+    includeUnobservable: opts.includeUnobservable !== false, // 扩展数据参与清洗统计（unobservable 用户表达也计入）
   });
   const result = cleanPairs(pairs);
   const bySession = {};

@@ -195,7 +195,8 @@ const ORCHESTRATION_RE =
  * （跨文件同 id = 同一消息，需去重）。pair 携带 msgId = 用户回应事件 id；同 topic 多次真实回应（不同消息）id 不同，必须保留。
  * @returns {Array<{topic:string, reply:string, label:string, ts:number, sessionId:string, msgId:string}>}
  */
-function extractQAPairs(sessionFile, sessionId) {
+function extractQAPairs(sessionFile, sessionId, opts = {}) {
+  const includeUnobservable = !!opts.includeUnobservable;
   const { rows, badLines } = readJsonL(sessionFile);
   const pairs = [];
   let pendingProducer = null;
@@ -220,7 +221,7 @@ function extractQAPairs(sessionFile, sessionId) {
       if (ORCHESTRATION_RE.test(text)) continue;
       if (pendingProducer) {
         const label = labelUserReply(text);
-        if (label !== 'unobservable') {
+        if (label !== 'unobservable' || includeUnobservable) {
           // 数据清洗：标签二次校验（cleaned），保留原始 label 双字段
           const { cleaned } = tagCleaned(label, text);
           // msgId = 用户回应事件顶层 id（消息级唯一）；无 id 的简单格式 → fallback 指纹
@@ -229,7 +230,7 @@ function extractQAPairs(sessionFile, sessionId) {
             topic: pendingProducer.topic || pendingProducer.text,
             reply: text,
             label,
-            cleaned,
+            cleaned: label === 'unobservable' ? 'unobservable' : cleaned,
             ts: ts || pendingProducer.ts || 0,
             sessionId,
             msgId,

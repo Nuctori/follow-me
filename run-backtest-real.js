@@ -311,6 +311,9 @@ if (userProfile.cleanInfo) {
 	console.error(
 		`[profile] 清洗: 画像来源配对 ${userProfile.cleanInfo.total} → clean ${userProfile.cleanInfo.clean}（cleanRate=${userProfile.cleanInfo.cleanRate}，排除=${JSON.stringify(userProfile.cleanInfo.counts)}）`,
 	);
+	console.error(
+		`[profile] 数据扩展: 画像来源(含 unobservable) ${userProfile.cleanInfo.total} vs 评估配对 ${pairs.length}（+${Math.max(0, userProfile.cleanInfo.total - pairs.length)}，画像用全部用户表达）`,
+	);
 }
 opts.userProfile = userProfile;
 // 种子证据（per-user 化）：从 per-user 种子文件读取（该用户的全局指令/显式声明派生的 L0 证据）。
