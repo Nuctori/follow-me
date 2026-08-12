@@ -305,21 +305,34 @@ function answerQuality(reply, producer) {
 }
 
 /**
- * 评分合成：consistency 由三维子分合成（anchors-v1-fixed）
- * 非追问预测（followupScore 缺失或 ≤0）→ consistency = matchScore（followup 权重并入 match，
- * 避免 0.5·match+0.3·0+0.2·answer 结构性压分——逐字命中'好，继续'也会被压到 misaligned 边界）
- * 追问预测 → 原公式 0.5·match + 0.3·followup + 0.2·answer
+ * 评分合成：consistency 由三维子分合成（anchors-v1-fixed）+ 第 4 维目标达成率（用户决策）
+ * 第 4 维 goalAchievementScore：预测的反应（追问/收口/指令）对"用户意图下目标达成"的推进度
+ *   —— 追问指向目标必要澄清点=高（70-90）；追问跑题/低效=低（30-50）；收口在目标达成后=高（80）；
+ *      收口过早（目标未达成）=低（30）；方向错且拖累目标=最低（20-40）
+ * 新公式（goal 存在时）：
+ *   追问预测：consistency = 0.45·match + 0.25·followup + 0.15·answer + 0.15·goal
+ *   非追问预测（followup≤0/null）：consistency = 0.75·match + 0.25·goal
+ * 向后兼容：goal 缺失（旧 judge 输出）→ 保持原行为（追问 0.5/0.3/0.2，非追问 = match），
+ *   不破坏旧轮次数据可比性。
  * @param {number|string} matchScore 0-100
  * @param {number|string|null} followupScore 0-100；非追问预测为 0 或 null
  * @param {number|string|null} answerExpectationScore 0-100
+ * @param {number|string|null} [goalAchievementScore] 0-100；第 4 维目标达成率（可选，缺失回退旧公式）
  * @returns {number|null} consistency 0-100
  */
-function synthesizeConsistency(matchScore, followupScore, answerExpectationScore) {
+function synthesizeConsistency(matchScore, followupScore, answerExpectationScore, goalAchievementScore) {
 	const m = Number(matchScore);
 	if (!Number.isFinite(m)) return null;
 	const f = Number(followupScore);
-	if (!Number.isFinite(f) || f <= 0) return Math.round(m * 10) / 10;
 	const a = Number.isFinite(Number(answerExpectationScore)) ? Number(answerExpectationScore) : 0;
+	const g = Number(goalAchievementScore);
+	const hasGoal = Number.isFinite(g) && goalAchievementScore !== null && goalAchievementScore !== undefined;
+	if (!Number.isFinite(f) || f <= 0) {
+		// 非追问预测：收口质量由目标达成衡量（goal 存在）；否则 = match（旧行为）
+		if (hasGoal) return Math.round((0.75 * m + 0.25 * g) * 10) / 10;
+		return Math.round(m * 10) / 10;
+	}
+	if (hasGoal) return Math.round((0.45 * m + 0.25 * f + 0.15 * a + 0.15 * g) * 10) / 10;
 	return Math.round((0.5 * m + 0.3 * f + 0.2 * a) * 10) / 10;
 }
 

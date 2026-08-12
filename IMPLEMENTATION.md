@@ -1002,3 +1002,13 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 - `node demo.js` 全 PASS（新增 stopdetect-v26 自检节）。
 - `node --check src/backtest.js src/stopdetect.js` 语法 OK。
 - 待验证：重跑 --predict（shouldStopHint 语义更新）+ v26 预测 + 3-judge 多数决评判（目标：mis 回到 ≤8%（停机错减半），mean 保持 ≥64）。
+
+## 第 4 维：目标达成率（用户决策：追问对"用户意图下的目标达成率"）
+
+- 背景：用户要求新增评分维度——追问/收口决策是否推进用户当前目标（用户立场下的有效追问）。
+- 实现：
+  - src/scoremath.js synthesizeConsistency 加第 4 参 goalAchievementScore：追问预测 0.45m+0.25f+0.15a+0.15g；非追问预测（followup=0）0.75m+0.25g（收口质量由目标达成衡量）；goal 缺失回退旧公式（向后兼容，不破坏旧轮次可比性）。
+  - src/judge-anchors.js：ANCHORS 8 锚点各加 goal 值（A1 推进目标=85 / A2 部分推进=60 / A3 收口过早=30 / A4 冒烟反馈=70 / A5 信息缺失=55 / A6 收口达成后=80 / A7 长指令=50 / A8 元层质问=65）；judgeAnchorPrompt 加第 4 维评分标准；CALIBRATION_SAMPLES 3 校准样本加 goal；calibrationPrompt 试评 matchScore+goal 两维。
+  - docs/judge-template.md：四维子分定义 + 新合成公式 + 输出协议加 goalAchievementScore 字段。
+  - demo.js：synthesizeConsistency 第 4 维单测（追问+goal / 非追问+goal / 收口过早压低 / goal 缺失回退）。
+- 重评 v26（新协议 4 维）后报告目标达成率均值（分层：追问类/收口类）。

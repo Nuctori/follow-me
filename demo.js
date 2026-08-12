@@ -1369,8 +1369,21 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	assert.strictEqual(guidance, Math.round((0.5 * 85 + 0.3 * 70 + 0.2 * 60) * 10) / 10, `追问预测原公式（got ${guidance}）`);
 	// matchScore 非法 → null
 	assert.strictEqual(synthesizeConsistency("abc", 0, 50), null, `非法 match → null`);
+	// 第 4 维 goalAchievementScore（用户决策：追问对'用户意图下的目标达成率'）
+	// 追问预测 + goal：0.45·match + 0.25·followup + 0.15·answer + 0.15·goal
+	const gGuidance = synthesizeConsistency(85, 70, 60, 80);
+	assert.strictEqual(gGuidance, Math.round((0.45 * 85 + 0.25 * 70 + 0.15 * 60 + 0.15 * 80) * 10) / 10, `追问+goal 新公式（got ${gGuidance}）`);
+	// 非追问预测 + goal：0.75·match + 0.25·goal
+	const gNonGuidance = synthesizeConsistency(85, 0, 60, 80);
+	assert.strictEqual(gNonGuidance, Math.round((0.75 * 85 + 0.25 * 80) * 10) / 10, `非追问+goal 新公式（got ${gNonGuidance}）`);
+	// 收口过早（goal 低）压低非追问分：match=85 但 goal=30 → 71.25 < 85
+	const premature = synthesizeConsistency(85, 0, 60, 30);
+	assert.ok(premature < 85, `收口过早 goal 压低收口分（got ${premature}）`);
+	// goal 缺失 → 回退旧公式（向后兼容，不破坏旧轮次可比性）
+	assert.strictEqual(synthesizeConsistency(85, 70, 60, undefined), guidance, `goal 缺失回退旧公式`);
+	assert.strictEqual(synthesizeConsistency(85, 0, 60, null), 85, `goal=null 回退非追问=match`);
 	console.log(
-		`PASS  synthesizeConsistency: 非追问=${nonGuidance}(=match) 追问=${guidance}(原公式) null=${synthesizeConsistency("abc", 0, 50)}`,
+		`PASS  synthesizeConsistency(4维): 追问+goal=${gGuidance}(新公式) 非追问+goal=${gNonGuidance}(0.75m+0.25g) 收口过早=${premature}(<85) 回退=${synthesizeConsistency(85, 70, 60, undefined) === guidance}`,
 	);
 }
 

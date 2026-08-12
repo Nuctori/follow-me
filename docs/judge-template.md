@@ -24,7 +24,9 @@
 
 ## 任务
 
-对照"模型预测的用户反应"（predictedIntent）与"用户实际回复"（reply），评三维子分：
+## 任务
+
+对照"模型预测的用户反应"（predictedIntent）与"用户实际回复"（reply），评四维子分：
 
 1. matchScore (0-100)：预测的追问/反应话题 vs 用户实际话题的对齐度。先对照 8 锚点定尺度：
    A1 逐字=85 | A2 方向对话题偏=62 | A3 方向错=38 | A4 冒烟测试反馈=70 | A5 信息缺失=55 |
@@ -33,9 +35,16 @@
    非追问预测时给 0 并注明
 3. answerExpectationScore (0-100)：用户实际回复作为"标准答案"的可靠度（信息量/相关性/真实性；
    空回复或 steering/自动化消息给 0——低质量回答的配对必须降权）
+4. goalAchievementScore (0-100)：**用户意图下的目标达成率**（第 4 维，用户决策）。从 (producer, reply) 推断用户当前目标
+   （一句话：如"让插件生产就绪"/"修复 bug"/"实现功能 X"），评预测的反应（追问/收口/指令）是否推进该目标：
+   追问指向目标必要澄清点=高（70-90）；追问跑题/低效（方向对话题偏）=中（50-65）；收口在目标达成后=高（80）；
+   收口过早（目标未达成）=低（30-40）；方向错且拖累目标=最低（20-40）；信息缺失=中性（55）；长指令/新任务委托=中性偏上（50）；
+   冒烟测试反馈=70（推进目标：测试验证）
 
-consistency = 0.5·matchScore + 0.3·followupScore + 0.2·answerExpectationScore
-（非追问预测 followupScore=0 或 null → consistency = matchScore，followup 权重并入 match；合成统一由 src/scoremath.js synthesizeConsistency 执行）
+consistency 合成（src/scoremath.js synthesizeConsistency，goal 存在时）：
+  追问预测：consistency = 0.45·matchScore + 0.25·followupScore + 0.15·answerExpectationScore + 0.15·goalAchievementScore
+  非追问预测（followupScore=0 或 null）：consistency = 0.75·matchScore + 0.25·goalAchievementScore
+  （goal 缺失——旧 judge 输出——回退旧公式：追问 0.5/0.3/0.2，非追问 = matchScore，不破坏旧轮次可比性）
 
 ## verdict 硬化（judge 不裁量档位）
 
@@ -47,20 +56,17 @@ under-specified 仅在预测文本明确声明"信息不足"且用户实际追�
 
 ## 输出（JSONL，每行一个）
 
-{"id":"...","matchScore":..,"followupScore":..,"answerExpectationScore":..,
+{"id":"...","matchScore":..,"followupScore":..,"answerExpectationScore":..,"goalAchievementScore":..,
  "consistency":..,"verdict":"consistent|partially-aligned|misaligned|under-specified",
  "mismatchDims":["方向|范围|优先级|约束|验收标准"],"comment":"一句理由（引用用户实际措辞）"}
 
 ## 纪律
 
-- 先做校准轮（3 校准样本），对照标准答案后再评正式样本。
+- 先做校准轮（3 校准样本：matchScore + goalAchievementScore），对照标准答案后再评正式样本。
 - 每次打分先对照 8 锚点再落笔。不得因预测写得详细/有理而加分——只按与用户实际回应对齐程度打分。
+- goalAchievementScore 必须推断用户当前目标后给出（在 comment 中注明推断的目标，如"目标=生产就绪"）。
 - 空 reply 不送 judge（上游已剔除）；如遇空 reply 输出 {"id":...,"matchScore":0,"verdict":"unjudgeable"}。
 - 逐行独立评判，不参照前后行。
-- 分歧判例（anchors-v1 实测）：预测核心关切未发生时——若"放行/继续"半分支命中按 A2/A6 尺度（55-80），
-  若完全无关按 A3（38）；候选式预测（"或短指令继续"）命中任一候选：逐字命中按 A1/A6（80-85），
-  仅方向命中按 A2（62）。
-```
 
 ## 输出协议
 
@@ -91,6 +97,7 @@ under-specified 仅在预测文本明确声明"信息不足"且用户实际追�
 **流程**：
 
 ```
+
 1. 正式评估：judge-output-part1.jsonl / judge-output-part2.jsonl（2 个独立 judge，锚点协议各评一半——同一配对必须两个 judge 都评，分片仅按 id 范围切）
 2. 分歧判定：node scripts/majority-judge.js --merge judge-output-part1.jsonl judge-output-part2.jsonl
    → need-third.jsonl（跨档分歧样本 id 列表）+ 统计（一致率/触发率/成本比）
@@ -98,6 +105,7 @@ under-specified 仅在预测文本明确声明"信息不足"且用户实际追�
 4. 多数决合并：node scripts/majority-judge.js --resolve --p1 judge-output-part1.jsonl --p2 judge-output-part2.jsonl --p3 judge-output-part3.jsonl
    → majority-verdicts.jsonl（每行 majorityVerdict + medianConsistency）+ 统计（触发率/成本比/多数决收敛率）
 5. 指标计算：主指标基于 majorityVerdict（档位）与 medianConsistency（分数）——run-backtest-real.js --score 传入 majority-verdicts.jsonl
+
 ```
 
 **判定规则**（src 内聚于 scripts/majority-judge.js）：
