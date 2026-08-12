@@ -356,6 +356,9 @@ if (judgeMode) {
 	if (result.error) {
 		console.error(`[judge] FAILED: ${result.error}`);
 	} else {
+		// 锚点版本标记（judge 协议稳定化：指标跨轮比较必须同锚点版本）
+		const { ANCHOR_VERSION } = require("./src/judge-anchors");
+		console.error(`[judge] anchorVersion=${ANCHOR_VERSION}`);
 		console.error(
 			`[judge] wrote ${result.judgeInputCount} pairs -> ${judgeInput}（预计评判批次 ~${Math.ceil(result.judgeInputCount / 10)}，成本≤${result.judgeInputCount} 次评分）`,
 		);

@@ -762,3 +762,17 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 **保留（正收益）**：metaJump 元层跳转建模（method-critique/process-challenge/new-directive/tool-operation/design-philosophy）+ 边界纪律 + 信息量置信度规则 + 数据清洗管线（GIGO）+ judge 协议（三维评分）。
 
 **教训（写死进 IMPLEMENTATION 防复发）**：预测策略的每个微调必须**全量 judge 验证**（≥80 样本），禁止小样本/单轮确认后继续叠加；指标以 v11-config 为回归基线，新改动不超 v11 即回退。
+
+## judge 协议稳定化（锚点 + 双评，anchors-v1）
+
+**根因（重大发现）**：v16 与 v11 同配置（v11-config），judge 得分却差约 30 分（v11 74.8 vs v16 ~45）——**指标波动主因是 judge 宽松度漂移（批间差异），不是模型变化**。v11-v16 的微调（v12 adoptExec / v13 话题精确度 / v14 contextJump / v15 句式）大部分是在测量噪声上优化：v11 74.8/16 → v12 67.1/13.6 → v13 70.8/14.6 → v14 60.1/21.1 → v15 55.9/27.7 的"退步"轨迹里混入了 judge 批次宽松度差异；v16 同配置重跑 ~45 分证明同一模型不同 judge 批次即可差 30 分。diag-eval 早在 v9 就建议"锚点注入 + 双评 κ"，未实施导致后续迭代在噪声上优化。
+
+**实现（judge 协议稳定化）**：
+
+1. `src/judge-anchors.js`（新）：3 个固定锚点示例——A1 逐字吻合=85（预测"会问跨项目分层基率是什么" 实际"跨项目分层基率是什么东西"）、A2 方向对话题偏=62（预测"会追问安装细节" 实际"readme 需要设计哲学"）、A3 方向错=38（预测"会接受交付" 实际"这个库在 pc 上安装了吗"）；`judgeAnchorPrompt()` 生成注入段，每次 judge 必须参照锚点打分；`ANCHOR_VERSION=anchors-v1`。
+2. `scripts/double-judge.js`（新）：双评协议——确定性抽样 n=20（mulberry32，seed 可复现）→ 两份相同样本交给两个独立 judge → `--kappa` 子命令算 Cohen's κ（verdict 类别一致率）；κ<0.6 输出"测量系统失效警告"。
+3. `docs/judge-template.md`（新）：完整 judge prompt 模板——锚点注入段 + 三维子分（matchScore/followupScore/answerExpectationScore）+ 合成公式 0.5·match+0.3·followup+0.2·answer + verdict 映射 + mismatchDims + 纪律（不得因写得详细加分、空 reply 判 unjudgeable）。
+4. `run-backtest-real.js`：`--judge` 输出 `[judge] anchorVersion=anchors-v1` 标记（指标跨轮比较必须同锚点版本）。
+5. 三维子分落地：consistency = 0.5·match + 0.3·followup + 0.2·answer——followup 评分追问本身质量（痛点×必要性，数学维度），answer 评分用户回复可靠性（空/steering 降权）。
+
+**使用协议（写死防复发）**：每次 judge 轮次必须 (a) 用 docs/judge-template.md 模板（含锚点注入段）；(b) 输出带 anchorVersion 标记；(c) 每轮跑双评 κ 抽查（κ<0.6 该轮指标不可作收敛依据）；(d) 跨轮比较只允许同锚点版本。指标以"同锚点版本下的 v11-config"为回归基线。
