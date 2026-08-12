@@ -1,155 +1,287 @@
 
 /**
- * 提灯（Lantern）v0.1 — 入口 API（FR-01 系统边界）
- * 提灯 = 意图代言层，执行器 = 宿主 agent（外部）。
- * 宿主发 4 事件（task-start/checkpoint/user-choice/deliverable-done），
- * 提灯消费事件、返回预测/缺口/审计结果。
+ * 提灯（Lantern）— 用户意图代言算法库入口
+ *
+ * 定位：纯预测 + 代言算法库（不捆绑宿主）。供任意宿主（agent/CLI/服务）集成：
+ *   - 预测用户反应（LLM 模拟用户思维）
+ *   - 代言门禁决策（该收口/该追问/该暴露）
+ *   - 目标达成评估（追问/收口决策对用户目标的推进度）
+ *   - 用户模型构建（per-user 管线）
+ *
+ * 可选集成：Lantern 类（宿主 4 事件 API，见 contracts.HOST_EVENTS）。
  */
-const path = require('path');
-const fs = require('fs');
-const { IntentStore } = require('./store');
-const { predict } = require('./predictor');
-const { GapDetector } = require('./gapdetect');
-const { Autonomy } = require('./autonomy');
-const { intentDeclaration, exposurePrompt, acceptanceChecklist } = require('./cli');
-const { HOST_EVENTS } = require('./contracts');
+// ---- 算法核心依赖 ----
+const { predict, COLD_START_PRIOR, EXPOSURE_THRESHOLD } = require('./predictor');
+const { GapDetector, PROBE_RATIO, TIMEOUT_MS } = require('./gapdetect');
+const { Autonomy, LEVELS, HYSTERESIS } = require('./autonomy');
+const { shouldStop } = require('./stopdetect');
+const { jumpChainMatch, loadCritiqueProfile, detectMetaJump, detectAdoptExec, detectContextJump } = require('./jumpchain');
+const { detectBehaviorSwitch } = require('./switchdetect');
+const { buildUserProfile, collectQAPairs, buildTopicJumpCandidates, painPointCandidates, loadSemanticDimensions, loadProfile8L, loadDimGraphLayers } = require('./backtest');
+const { computeInfoScore } = require('./infodim');
+const { retrieveRelated, buildHistoryIndex } = require('./rag');
+const { buildCooccurrenceGraph, inferLayers, activateDims } = require('./dimgraph');
+const { cleanPairs, cleanAllSessions } = require('./dataclean');
+const { learnQuestionEIG, eigForType, painPoint, answerQuality, evaluatePredictions, buildConcernProfile } = require('./scoremath');
+const { estimateAcceptPrior } = require('./calib');
+const { checkSignal, checkPrediction, checkGapEvent, checkChoice, checkAuditResult, REACTION_CLASSES } = require('./contracts');
 
-class Lantern {
-  /**
-   * @param {object} opts {dataDir, modelFile, eventsFile}
-   */
-  constructor(opts = {}) {
-    const dir = opts.dataDir || path.join(process.cwd(), 'data');
-    this.dataDir = dir;
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    this.store = new IntentStore(opts.modelFile || path.join(dir, 'model.json'));
-    this.gaps = new GapDetector(opts.eventsFile || path.join(dir, 'events.jsonl'));
-    this.autonomy = new Autonomy();
-    this.cursor = null;
-    this.nb = this.store.classifier(); // F-2：生产预测加载持久化分类器（回测学到的参数）
-    this._pendingExposures = new Set(); // FR-15：未回收的暴露缺口（Q-02 守卫）
+/**
+ * (a) 预测用户反应 — 纯算法核心
+ *
+ * 两种模式：
+ *   - 贝叶斯快速预测（默认，零依赖即用）：基于用户模型 + 会话状态统计打分
+ *   - LLM 模拟思维：传入 { llm: true } 返回 predict-input 行结构（含完整画像/上下文/痛点候选），
+ *     宿主送 LLM 后可用 buildPredictionFromLlm() 或 readPredictOutput() 回读。
+ *
+ * @param {object} input { producer, sessionContext, sessionId, ts, profile?, opts? }
+ *   producer: 代理产出文本（当前轮）
+ *   sessionContext: 会话历史（此前轮次）
+ *   profile: buildProfile() 的产物（含 taste/reactionStats/dimensions 等）；省略则冷启动
+ * @returns {object} { intentCategory, confidence, predictedIntent, requireExposure, infoScore, painPointCandidates, llmInput? }
+ */
+function predictReaction(input) {
+  const producer = String(input.producer || '');
+  const now = input.ts || Date.now();
+  const store = (input.profile && input.profile._store) || null;
+  const ctx = {
+    advSeen: (input.ctx && input.ctx.advSeen) || 0,
+    guidSeen: (input.ctx && input.ctx.guidSeen) || 0,
+    stage: (input.ctx && input.ctx.stage) || 0,
+  };
+  const pr = predict({
+    topic: producer,
+    store,
+    evidenceCount: store ? store.evidenceCount() : 0,
+    now,
+    nb: (input.profile && input.profile.nb) || null,
+    ctx,
+  });
+  const info = computeInfoScore(producer, input.profile ? summarizeForInfo(input.profile) : null);
+  const critiqueProfile = (input.profile && input.profile.critiqueProfile) || loadCritiqueProfile(input.profile && input.profile.critiqueFile);
+  const candidates = painPointCandidates(producer, critiqueProfile);
+  const result = {
+    id: pr.id,
+    intentCategory: pr.expectedChoice || 'guidance',
+    confidence: pr.confidence,
+    predictedIntent: pr.predictedIntent || (pr.requireExposure ? '用户会追问或要求补充信息（低置信，需暴露确认）' : '用户会接受当前产出并继续执行'),
+    requireExposure: pr.requireExposure,
+    infoScore: info,
+    painPointCandidates: candidates,
+  };
+  if (input.llm) {
+    // LLM 模式：返回 predict-input 行结构（宿主送 LLM 模拟用户思维）
+    result.llmInput = buildPredictInput(input, info, candidates);
   }
-
-  /** 宿主事件入口（FR-01：4 事件） */
-  emit(hostEvent) {
-    if (!HOST_EVENTS.includes(hostEvent.type)) throw new Error(`unknown host event: ${hostEvent.type}`);
-    switch (hostEvent.type) {
-      case 'task-start': return this._onTaskStart(hostEvent);
-      case 'checkpoint': return this._onCheckpoint(hostEvent);
-      case 'user-choice': return this._onUserChoice(hostEvent);
-      case 'deliverable-done': return this._onDeliverable(hostEvent);
-    }
-  }
-
-  /** 信号入口（宿主或 extractor 均可供）：显式声明等 → 模型更新（FR-06/FR-08） */
-  ingest(signal, now = Date.now()) {
-    const e = this.store.applySignal(signal, now);
-    this.store.commit(now);
-    return e;
-  }
-
-  /** 对抗/引导分类器重训（F-2：宿主提供 QA 配对 → learnNaiveBayes → 持久化 → 生产预测生效） */
-  retrainClassifier(pairs, now = Date.now()) {
-    if (!Array.isArray(pairs) || pairs.length === 0) return { trained: false, reason: 'no pairs' };
-    const { learnNaiveBayes } = require('./classifier');
-    const nb = learnNaiveBayes(pairs);
-    this.nb = nb;
-    this.store.setClassifier(nb).commit(now);
-    return { trained: true, vocabSize: nb.vocabSize };
-  }
-
-  _onTaskStart(ev) {
-    this.gaps.taskStart();
-    const decl = intentDeclaration({
-      goal: ev.goal || '(未提供)',
-      acceptance: ev.acceptance || ['(未提供验收清单)'],
-      tasteConstraints: Object.keys(this.store.activeTaste()),
-      autonomyLabel: this.autonomy.label(),
-    });
-    // 确认动作本身 = explicit 级证据（FR-03）
-    // 确认动作本身 = explicit 级证据（FR-03）
-    if (ev.confirmed) {
-      this.ingest({ type: 'explicit', layer: 'L0', key: 'taste.task-confirmed', value: 0.6, confidence: 0.6, evidence: [{ type: 'explicit', quote: 'task-confirmed', at: 'host' }], ts: ev.ts || Date.now() });
-    } else {
-      // Q-07 修复（FR-03 fail-closed）：意图声明不确认 → 自主度强制归最低档 0（对齐 NFR-09）
-      this.autonomy.set(0, 'intent-declaration unconfirmed (FR-03 fail-closed)', ev.ts || Date.now());
-    }
-    return { declaration: decl, autonomy: this.autonomy.label() };
-  }
-
-  _onCheckpoint(ev) {
-    const now = ev.ts || Date.now();
-    const evidenceCount = this.store.evidenceCount();
-    // F-2 + 诊断修复轮 C：生产预测接通分类器 + 会话状态特征（宿主在 ev.ctx 提供 advSeen/guidSeen/stage）
-    const pr = predict({ topic: ev.topic || 'checkpoint', store: this.store, evidenceCount, now, nb: this.nb, ctx: ev.ctx });
-    const isProbe = this.gaps.shouldProbe();
-    const source = isProbe ? 'probe' : 'exposure';
-    // FR-07：介入地板由 shouldProbe 保证（每任务 ≥1 次强制暴露）
-    const prompt = exposurePrompt(pr, `conf=${Math.round(pr.confidence * 100)}%`);
-    // FR-15（Q-02）：暴露已发出（低置信强制或探针）→ 登记待回收，done 前必须回收
-    if (pr.requireExposure || isProbe) this._pendingExposures.add(pr.id);
-    return { prediction: pr, source, prompt, requireExposure: pr.requireExposure || isProbe };
-  }
-
-  /** 用户选择回流（FR-06/FR-08）：被动接受=弱证据、主动推翻=强证据 */
-  _onUserChoice(ev) {
-    const prediction = ev.prediction;
-    const label = ev.label; // 宿主已把用户输入映射为 4 类别（或 null=超时）
-    const gap = this.gaps.detect(prediction, label, { source: ev.source || 'exposure', now: ev.ts || Date.now() });
-    // FR-15（Q-02）：回收对应暴露（超时缺口也算回收——缺口已计，未决状态解除）
-    if (prediction && prediction.id) this._pendingExposures.delete(prediction.id);
-    if (gap.type === 'mismatch') {
-      // 主动推翻 = 强证据（FR-06/C-11 折中）
-      this.ingest({
-        type: 'explicit', layer: 'L0', key: `taste.${prediction.topic.slice(0, 10)}`, value: 0.4,
-        confidence: 0.7, evidence: [{ type: 'explicit', quote: `override:${label}`, at: 'choice' }], ts: ev.ts || Date.now(),
-      });
-    } else if (gap.type === 'match' && ev.source === 'exposure') {
-      // 被动接受 = 弱证据（accepted，低权重），不参与 L0 强更新（FR-06）
-      // v0.1：仅计数，不入模型（防 Goodhart 自我确认，B-07/B-09）
-    }
-    return gap;
-  }
-
-  /** 交付完成（FR-11/FR-13）：验收项清单 + 对抗性检查点；拒绝 → 缺口事件 + 信任恢复 */
-  _onDeliverable(ev) {
-    // FR-15（Q-02）：缺口未决时禁止进入 done（fail-closed，对齐 H1：状态不得被覆盖丢失）
-    if (this._pendingExposures.size > 0) {
-      return {
-        blocked: true,
-        reason: `仍有 ${this._pendingExposures.size} 个未回收的暴露缺口，请先处理（checkpoint 暴露 → user-choice 回收）再交付`,
-        pending: [...this._pendingExposures],
-      };
-    }
-    // Q-14 修复（NFR-09 fail-closed）：宿主漏传 accepted 字段 → 默认未决/不放行，禁止静默按通过
-    if (typeof ev.accepted !== 'boolean') {
-      return {
-        blocked: true,
-        reason: 'deliverable-done event missing required boolean field accepted: fail-closed, deliverable not released',
-        pending: [...this._pendingExposures],
-      };
-    }
-    const rejected = this.gaps.recordAcceptance(ev.accepted);
-    if (rejected) {
-      this.gaps._append({ type: 'acceptance-reject', ts: ev.ts || Date.now(), item: ev.item || 'deliverable' });
-      // FR-13：验收拒绝 = 最高权重缺口，自主度强制重置到浅层
-      this.autonomy.set(0, 'acceptance-reject reset', ev.ts || Date.now());
-    }
-    this.gaps.taskEnd();
-    const checklist = acceptanceChecklist({
-      items: ev.acceptanceItems || [],
-      adversarialPoints: ev.adversarialPoints || ['交付物是否超出需求范围？', '是否遗漏了验收清单中的任何一项？', '实现是否违背了你的品味约束？'],
-    });
-    return { rejected, blocked: false, autonomy: this.autonomy.label(), checklist };
-  }
-
-  metrics() { return this.gaps.rates(); }
-
-  setAutonomy(level, reason) { return this.autonomy.set(level, reason); }
-
-  setAutonomyMax(max) { this.autonomy.setMax(max); }
-
-  activeTaste() { return this.store.activeTaste(); }
+  return result;
 }
 
-module.exports = { Lantern };
+/** LLM 模式辅助：构造 predict-input 行（与 run-backtest-real.js --predict 同构，含画像/上下文/候选） */
+function buildPredictInput(input, info, candidates) {
+  const profile = input.profile || {};
+  return {
+    id: (input.id) || `reaction-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    producer: String(input.producer || '').slice(0, 800),
+    sessionContext: String(input.sessionContext || '').slice(0, 600),
+    userModelSummary: profile.summaryText || '冷启动（无画像）',
+    infoScore: info,
+    priorUserReaction: `advSeen=${(input.ctx && input.ctx.advSeen) || 0},guidSeen=${(input.ctx && input.ctx.guidSeen) || 0}`,
+    painPointCandidates: candidates,
+    sessionId: input.sessionId || '',
+    ts: input.ts || Date.now(),
+  };
+}
+
+function summarizeForInfo(profile) {
+  return profile.taste ? Object.keys(profile.taste).slice(0, 20).map((k) => `${k}(n=${profile.taste[k].nEvidence})`) : null;
+}
+
+/**
+ * (b) 代言门禁决策 — 该收口 / 该追问 / 该暴露
+ *
+ * @param {object} input { producer, sessionContext, profile?, autonomyLevel?, opts? }
+ * @returns {object} {
+ *   shouldStop: boolean,          // 该收口（producer 完整可验收 + 无未决关切）
+ *   action: 'stop'|'question'|'expose',
+ *   question: string|null,        // 应追问的痛点方向（来自批判档案/候选）
+ *   painPointCandidates: string[],
+ *   exposeOptions: string[],      // 暴露选项（缺口二选一 + 逃生口）
+ *   requireExposure: boolean,     // 低置信强制暴露 / 探针
+ * }
+ */
+function gateDecision(input) {
+  const producer = String(input.producer || '');
+  const sessionContext = String(input.sessionContext || '');
+  const profile = input.profile || {};
+  const now = input.ts || Date.now();
+  // 1) 停机判断（该收口）：批判档案数组（用户痛点）+ 会话先验
+  const critiqueProfile = profile.critiqueProfile || loadCritiqueProfile(profile.critiqueFile);
+  const stop = shouldStop(producer, critiqueProfile, {
+    guidSeen: (input.ctx && input.ctx.guidSeen) || 0,
+    acceptSeen: (input.ctx && input.ctx.acceptSeen) || 0,
+  });
+  // 2) 元层/行为切换跳转检测（用户可能不顺着产出走）
+  const metaJump = detectMetaJump(producer, sessionContext);
+  const behaviorSwitch = detectBehaviorSwitch(sessionContext, producer);
+  const adoptExec = detectAdoptExec(metaJump, sessionContext);
+  // 3) 暴露判定：低置信（predictReaction.requireExposure）或探针（每任务 ≥1）
+  const probe = new GapDetector(input.eventsFile).shouldProbe();
+  const reaction = predictReaction({ producer, sessionContext, ts: now, profile, ctx: input.ctx });
+  const candidates = reaction.painPointCandidates || [];
+  const shouldExpose = reaction.requireExposure || probe;
+
+  let action = 'stop';
+  if (shouldExpose) action = 'expose';
+  else if (!stop || metaJump.length > 0 || behaviorSwitch) action = 'question';
+
+  return {
+    shouldStop: stop && !metaJump.length && !behaviorSwitch,
+    action,
+    question: action === 'question' ? (candidates[0] || '追问用户当前产出的未决关切') : null,
+    painPointCandidates: candidates,
+    exposeOptions: action === 'expose' ? ['接受当前产出', '需要修改（给出具体点）', '都不是/自由输入'] : [],
+    requireExposure: shouldExpose,
+    metaJump,
+    behaviorSwitch,
+    adoptExec,
+  };
+}
+
+/**
+ * (c) 目标达成评估 — 追问/收口决策对用户目标的推进度
+ *
+ * 纯数学模式（默认）：scoremath 计算（EIG 必要性 × 痛点 PMI × 回答质量）
+ * LLM judge 模式：传入 { llm: true } 返回 judge-input 行（宿主送 LLM 评 matchScore/followupScore/goalAchievementScore）
+ *
+ * @param {object} input { producer, predictedIntent, reply, profile?, llm? }
+ * @returns {object} { score, verdict, dims, math?, llmInput? }
+ */
+function goalAchievement(input) {
+  const producer = String(input.producer || '');
+  const predictedIntent = String(input.predictedIntent || '');
+  const reply = String(input.reply || '');
+  if (!reply.trim()) {
+    return { score: 0, verdict: 'unjudgeable', dims: ['empty-reply'] };
+  }
+  if (input.llm) {
+    return {
+      score: null,
+      verdict: 'pending-llm-judge',
+      dims: [],
+      llmInput: {
+        id: `judge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        producer: producer.slice(0, 800),
+        reply: reply.slice(0, 800),
+        predictedIntent: predictedIntent.slice(0, 400),
+      },
+    };
+  }
+  // 数学评分：EIG 必要性（learnQuestionEIG）+ 痛点 PMI + 回答质量
+  const concerns = buildConcernProfile(input.profile || {});
+  const typeKey = /追问|要求补充|追问/.test(predictedIntent) ? 'guidance' : (predictedIntent.includes('接受') ? 'accept' : 'other');
+  const necessity = eigForType(typeKey) ?? 0;
+  const painRaw = painPoint(predictedIntent, concerns) ?? 0;
+  const aqRaw = answerQuality(reply) ?? 0;
+  const pain = typeof painRaw === 'number' ? painRaw : ((painRaw && typeof painRaw.pain === 'number') ? painRaw.pain : 0);
+  const aq = typeof aqRaw === 'number' ? aqRaw : ((aqRaw && typeof aqRaw.quality === 'number') ? aqRaw.quality : 0);
+  const score = Math.round(Math.min(100, 60 * necessity + 30 * pain + 10 * aq) * 10) / 10;
+  return {
+    score,
+    verdict: score >= 70 ? 'advancing' : score >= 45 ? 'partial' : 'not-advancing',
+    dims: [
+      necessity < 0.4 ? 'low-necessity' : 'necessary',
+      pain < 0.3 ? 'pain-point-missed' : 'pain-point-hit',
+    ],
+    math: { necessity, pain, answerQuality: aq },
+  };
+}
+
+/**
+ * (d) 用户模型构建 — per-user 管线入口
+ *
+ * @param {string} sessionsDir 用户会话目录（JSONL）
+ * @param {object} opts { includeUnobservable=true, trainOnlyCutoffTs?, seedSignals? }
+ * @returns {object} 用户模型：{ summaryText, reactionStats, taste, acceptPrior, dimensions, profile8L, dimLayers, chains, cleaning }
+ */
+function buildProfile(sessionsDir, opts = {}) {
+  const includeUnobservable = opts.includeUnobservable !== false;
+  const result = buildUserProfile(sessionsDir, { includeUnobservable, trainOnlyCutoffTs: opts.trainOnlyCutoffTs });
+  const profile = {
+    summaryText: result.summaryText || summarizeUserProfileText(result),
+    reactionStats: result.reactionStats || result.reactions || null,
+    taste: result.taste || null,
+    acceptPrior: result.acceptPrior != null ? result.acceptPrior : (result.reactionStats ? result.reactionStats.acceptRate : null),
+    dimensions: loadSemanticDimensions(opts.dimensionsFile),
+    profile8L: loadProfile8L(opts.profile8LFile),
+    dimLayers: loadDimGraphLayers(opts.dimGraphFile),
+    nb: result.nb || null,
+    _store: result.store || null,
+  };
+  // 清洗统计（GIGO）
+  const cleaned = cleanAllSessions(sessionsDir, { includeUnobservable });
+  profile.cleaning = { total: cleaned.total, cleanCount: cleaned.cleanCount, cleanRate: cleaned.cleanRate, excluded: cleaned.counts };
+  return profile;
+}
+
+function summarizeUserProfileText(result) {
+  const t = result.taste || {};
+  const keys = Object.keys(t);
+  if (keys.length === 0) return '冷启动（无 L0 条目）';
+  return keys.slice(0, 20).map((k) => `${k}(v=${t[k].value},n=${t[k].nEvidence})`).join('; ');
+}
+
+// ---- 可选集成：宿主 4 事件 API（保留）----
+const { Lantern } = require('./lantern');
+
+module.exports = {
+  // 纯算法核心
+  predictReaction,
+  gateDecision,
+  goalAchievement,
+  buildProfile,
+  // 底层工具（高级用法）
+  buildPredictInput,
+  collectQAPairs,
+  cleanPairs,
+  cleanAllSessions,
+  learnQuestionEIG,
+  eigForType,
+  painPoint,
+  answerQuality,
+  evaluatePredictions,
+  buildConcernProfile,
+  estimateAcceptPrior,
+  computeInfoScore,
+  jumpChainMatch,
+  detectMetaJump,
+  detectBehaviorSwitch,
+  detectAdoptExec,
+  detectContextJump,
+  shouldStop,
+  buildTopicJumpCandidates,
+  retrieveRelated,
+  buildHistoryIndex,
+  buildCooccurrenceGraph,
+  inferLayers,
+  activateDims,
+  buildUserProfile,
+  // 常量
+  REACTION_CLASSES,
+  PROBE_RATIO,
+  TIMEOUT_MS,
+  EXPOSURE_THRESHOLD,
+  COLD_START_PRIOR,
+  // 可选集成（宿主事件）
+  Lantern,
+  HOST_EVENTS: require('./contracts').HOST_EVENTS,
+  Autonomy,
+  GapDetector,
+  LEVELS,
+  HYSTERESIS,
+  // 校验
+  checkSignal,
+  checkPrediction,
+  checkGapEvent,
+  checkChoice,
+  checkAuditResult,
+};

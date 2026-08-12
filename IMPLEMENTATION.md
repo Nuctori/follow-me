@@ -1027,3 +1027,27 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
   - node run-backtest-real.js --predict：125 对，painPointCandidates 125/125（批判档案候选，如"测试覆盖不足/证明义务缺失、审计机制缺失/未交叉审计、未验收就口/完成声明质疑"），predictFrame 含痛点候选 125/125。
   - node --check src/backtest.js src/jumpchain.js src/stopdetect.js 语法 OK。
   - 待验证：重跑 v27 预测 + 3-judge 多数决评判（目标：partially 中候选命中率提升、mean 冲 70）。
+
+## 发布定位：纯算法库（v0.1.0 调整）
+
+用户决策：先作为"纯的预测和代言算法生成的"库发布——不捆绑宿主，供任意宿主集成。
+
+### 改动
+
+1. **src/index.js 重构为算法库入口**（45 个导出）：
+   - `predictReaction(input)`：预测用户反应（intentCategory/confidence/predictedIntent/痛点候选）；`llm:true` 时返回 predict-input 行（宿主送 LLM 模拟用户思维）
+   - `gateDecision(input)`：代言门禁决策（shouldStop / action: stop|question|expose / 痛点方向 / 暴露选项）
+   - `goalAchievement(input)`：目标达成评估（数学评分 EIG×PMI×AQ；`llm:true` 返回 judge-input 行）
+   - `buildProfile(sessionsDir, opts)`：用户模型构建（per-user 管线入口，含清洗统计）
+   - 保留 Lantern 类（宿主 4 事件）为可选集成（移入 src/lantern.js）
+2. **package.json**：main/exports 指向 src/index.js；description 改算法库定位；keywords 加 user-modeling/intent-prediction/llm-judge/intent-proxy
+3. **README.md 重构**：快速开始（3 行代码调用 4 API）、API 参考表、算法架构、效果指标（v27：mis 5.6%/目标达成率 69.8）、宿主集成示例、诚实边界
+4. **examples/basic-host.js**：改为调用库 API（buildProfile/predictReaction/gateDecision/goalAchievement）+ 附 Lantern 4 事件
+5. **bin/follow-me.js 保留**（CLI 便捷入口）；demo.js 全 PASS
+6. **修复**：predictor.js null store 防御（冷启动库调用）；painPointCandidates/stopdetect 的 profile 结构适配（批判档案数组）；goalAchievement 数学评分对象取值（pain.quality 字段）
+
+### 验证
+
+- `node demo.js` 全 PASS（含新增 painPointCandidates-v27 自检）
+- `node examples/basic-host.js` 全流程通过（4 API + Lantern 集成）
+- `npm pack --dry-run` 验证（28 文件）

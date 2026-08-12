@@ -101,7 +101,7 @@ function hashString(s) {
 
 function predict({ topic, store, evidenceCount, now = Date.now(), nb, tau = DEFAULT_TAU, ctx }) {
 	const topicText = String(topic || "");
-	const cold = (evidenceCount || store.evidenceCount()) < COLD_START_EVIDENCE_N;
+	const cold = ((evidenceCount != null ? evidenceCount : (store ? store.evidenceCount() : 0)) < COLD_START_EVIDENCE_N);
 
 	let expectedChoice = "accept";
 	let confidence;
