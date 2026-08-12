@@ -306,12 +306,16 @@ if (chainsMode) {
 	process.exit(0);
 }
 const opts = { pairs, splitRatio, windowDays: 30, windowSessions: 50, eigTableFile: path.join(outDir, "question-eig-table.json") };
-// 用户画像（FR-22 补充，充分建模）：从全部历史会话构建描述性聚合画像，
+// 用户画像（FR-22 补充，充分建模）：从历史会话构建描述性聚合画像，
 // 作为 LLM 预测器（模拟用户思维）的建模依据（predict-input 的 userModelSummary）。
-// 含验证组会话的画像构建 = 在线部署等价（用户模型就建在所有历史上）；
-// 画像不含任何配对的具体标签结果（无逐对答案），无验证组标签泄漏。
-console.error(`[profile] 构建用户画像（${sessionsDir}）…`);
-const userProfile = buildUserProfile(sessionsDir, { includeNested: true });
+// v24 train-only（测量可信度）：画像只用时间序切分点之前的配对（验证组会话不参与，
+// 消除同源偏差——此前画像含验证组会话文本，follow_me 会话评估虚高 83.7 vs 62.1）。
+// 静态档案（8层/语义维度/批判跳跃，outputs/user-*.json）仍含全部会话——provenance 诚实标注。
+const sortedPairs = opts.pairs.slice().sort((a, b) => (a.ts || 0) - (b.ts || 0));
+const splitAt = Math.floor(sortedPairs.length * opts.splitRatio);
+const profileCutoffTs = sortedPairs[splitAt - 1] && Number.isFinite(sortedPairs[splitAt - 1].ts) ? sortedPairs[splitAt - 1].ts : null;
+console.error(`[profile] 构建用户画像（${sessionsDir}）… train-only cutoffTs=${profileCutoffTs}（splitAt=${splitAt}/${sortedPairs.length}）`);
+const userProfile = buildUserProfile(sessionsDir, { includeNested: true, cutoffTs: profileCutoffTs });
 console.error(
 	`[profile] l0=${userProfile.l0Entries.length} 维度=${userProfile.dimensions ? userProfile.dimensions.length : 0} 反应=${JSON.stringify(userProfile.reactionStats)} 领域=[${userProfile.dominantTopics.join(", ")}]`,
 );
@@ -321,6 +325,13 @@ if (userProfile.cleanInfo) {
 	);
 	console.error(
 		`[profile] 数据扩展: 画像来源(含 unobservable) ${userProfile.cleanInfo.total} vs 评估配对 ${pairs.length}（+${Math.max(0, userProfile.cleanInfo.total - pairs.length)}，画像用全部用户表达）`,
+	);
+}
+// v24 provenance（诚实标注测量口径）：train-only 统计画像 + 全局静态档案的偏差声明
+if (userProfile.provenance) {
+	const p = userProfile.provenance;
+	console.error(
+		`[profile] provenance: trainOnly=${p.trainOnly}（trainN=${p.trainN} vs totalN=${p.totalN}）；静态档案（8层/维度/批判跳跃）仍基于全部会话——评估含其文本的会话时存在残余同源偏差`,
 	);
 }
 opts.userProfile = userProfile;

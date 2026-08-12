@@ -1053,9 +1053,9 @@ console.log(`PASS  metaJump: design→[${mjDesign.map((x) => x.type).join("|")}]
 
 // ---------- 16.5b v22 话题跳跃检测（topic-jump：完成/解决/结论类产出 + 无强批判） ----------
 section("16.5b 话题跳跃检测（topic-jump，v22）");
-// 完成/解决类产出 + 无批判 → topic-jump 命中
-const tjDone = detectMetaJump("完成。修复已解决，验证通过，最终交付总结：全部收尾，清单如下。", "");
-assert.ok(tjDone.some((x) => x.type === "topic-jump"), `完成/解决类产出触发 topic-jump（got ${tjDone.map((x) => x.type).join("|")}）`);
+// 调研结论/收尾类产出（无实现词）+ 无批判 → topic-jump 命中（v24：实现类已归 smoke-test-feedback）
+const tjDone = detectMetaJump("调研结论：社区没有现成库，自研路线已列出，最终收尾。", "");
+assert.ok(tjDone.some((x) => x.type === "topic-jump"), `结论/收尾类产出触发 topic-jump（got ${tjDone.map((x) => x.type).join("|")}）`);
 // 完成类产出 + 强批判（明确否定）→ topic-jump 不命中（先批判不跳转）
 const tjCritical = detectMetaJump("完成修复，但这个方法不对，方案被拒绝，拍脑袋不可行。", "");
 assert.ok(!tjCritical.some((x) => x.type === "topic-jump"), `含强批判不触发 topic-jump（got ${tjCritical.map((x) => x.type).join("|")}）`);
@@ -1659,6 +1659,55 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	assert.ok(Array.isArray(sw.CLOSE_WORDS) && sw.CLOSE_WORDS.length > 10, "CLOSE_WORDS 词表非空");
 
 	console.log("PASS  v17: 行为切换检测 — accept-to-critique/blocked-query/sleep-delegate/question-to-accept 四型命中 + 无信号不触发");
+}
+
+// ---- v24：冒烟测试反馈（用户洞察：'为什么有两个地图控件'不是发散跳跃而是冒烟测试反馈）----
+{
+	const { detectMetaJump } = require("./src/jumpchain");
+	// 实现/修复/构建类产出 → smoke-test-feedback 命中（且抑制 topic-jump）
+	const impl = detectMetaJump("完成。修复了双地图控件 bug：`MapView` 重复挂载导致，已改为单例。测试 128/128 全绿。");
+	const smokeHit = impl.some((m) => m.type === "smoke-test-feedback");
+	const topicHit = impl.some((m) => m.type === "topic-jump");
+	assert.ok(smokeHit, `实现类产出 → smoke-test-feedback 命中（got ${JSON.stringify(impl.map((m) => m.type))}）`);
+	assert.ok(!topicHit, `实现类产出 → topic-jump 被抑制（smoke-test 优先）`);
+	// 调研/结论类（无实现内容）→ topic-jump 保留
+	const concl = detectMetaJump("调研结论：社区无现成方案，建议自研，已列出路线图。");
+	const cSmoke = concl.some((m) => m.type === "smoke-test-feedback");
+	const cTopic = concl.some((m) => m.type === "topic-jump");
+	assert.ok(!cSmoke, `结论类产出不触发 smoke-test（got ${JSON.stringify(concl.map((m) => m.type))}）`);
+	console.log("PASS  v24: 冒烟测试反馈 — 实现类→smoke-test（topic-jump 抑制），结论类→topic-jump");
+}
+
+// ---- v24：train-only 画像（测量可信度：cutoffTs 过滤验证组配对，消除同源偏差）----
+{
+	const fsx = require("fs");
+	const os = require("os");
+	const pathx = require("path");
+	const { buildUserProfile } = require("./src/backtest");
+	const tmpDir = fsx.mkdtempSync(pathx.join(os.tmpdir(), "lantern-trainonly-"));
+	const sessDir = pathx.join(tmpDir, "sessions");
+	fsx.mkdirSync(sessDir, { recursive: true });
+	// 两段会话：t=1000（train 段）+ t=2000（验证段）
+	const s1 = pathx.join(sessDir, "s1.jsonl");
+	const s2 = pathx.join(sessDir, "s2.jsonl");
+	const mkLine = (role, text, ts) =>
+		JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }], timestamp: ts, id: `m-${ts}` } });
+	const line = (role, text, ts) => mkLine(role, text, ts);
+	const file1 = [line("assistant", "完成 A 方案实现。", 900), line("user", "好，继续。", 1000)].join("\n");
+	const file2 = [line("assistant", "完成 B 方案实现。", 1900), line("user", "审计一下。", 2000)].join("\n");
+	fsx.writeFileSync(s1, file1);
+	fsx.writeFileSync(s2, file2);
+	// cutoff=1000：验证段（s2）不参与画像
+	const prof = buildUserProfile(sessDir, { includeNested: true, cutoffTs: 1000 });
+	assert.ok(prof.provenance && prof.provenance.trainOnly === true, "provenance.trainOnly=true");
+	assert.ok(prof.provenance.trainN < prof.provenance.totalN, `trainN=${prof.provenance.trainN} < totalN=${prof.provenance.totalN}`);
+	assert.ok(prof.reactionStats.n <= 1, `验证段配对不进画像（reactionStats.n=${prof.reactionStats.n}）`);
+	// 无 cutoff → 全量
+	const full = buildUserProfile(sessDir, { includeNested: true });
+	assert.ok(!full.provenance.trainOnly, "无 cutoff → trainOnly=false");
+	assert.ok(full.reactionStats.n >= 2, `全量画像含全部配对（n=${full.reactionStats.n}）`);
+	fsx.rmSync(tmpDir, { recursive: true, force: true });
+	console.log("PASS  v24: train-only 画像 — cutoffTs 过滤验证段配对，provenance 诚实标注");
 }
 
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

@@ -43,15 +43,19 @@ const META_JUMP_RULES = [
 		chain: "涉及工具/操作语境 → 用户转向工具使用疑问（中断/查看/控制/翻页）",
 	},
 	{
+		type: "smoke-test-feedback",
+		produceKeywords: ["实现", "修复", "重构", "迁移", "构建", "发布", "落地", "已实现", "已修复", "完成交付", "重新编译", "打包"],
+		chain: "产出为实现/修复/构建完成类（v24：用户洞察——'为什么有两个地图控件'不是发散跳跃而是冒烟测试反馈：AI 交付实现 → 用户冒烟测试 → 发现 bug 反馈，是可预测的流程模式）：预测'用户会测试产物并反馈发现的具体 bug/问题'（guidance/minor，方向可预测、具体 bug 不可预测——信息缺失靠暴露兜底），而非顺延产出内容追问",
+	},
+	{
 		type: "topic-jump",
-		produceKeywords: ["完成", "修复", "解决", "结论", "收尾", "最终", "已实现", "验证通过", "全部完成", "交付", "收官"],
+		produceKeywords: ["完成", "解决", "结论", "收尾", "最终", "已实现", "验证通过", "全部完成", "交付", "收官"],
 		chain: "产出为完成/解决/调研结论类且无强批判 → 用户高概率跳向全新话题（新库发现/新数据问题/产品之问/新方向），预测 guidance 方向（会跳向新关切）而非具体追问（v22：v18 mis 8/12 是话题跳跃——用户从当前 topic 的追问/批判跳到全新主题）",
 	},
 ];
 
 /**
  * topic-jump 的批判抑制词表（无强批判才触发话题跳跃）：
- * 复用 ADOPT_HARD_CRITICAL 的确定性词，去掉'别/不要/不用'等子串易误伤词（v14 教训），
  * 叠加 producer 自问质疑（为什么/为何——产出自身在质疑时用户先回应质疑而非跳转）。
  */
 const TOPIC_JUMP_CRITICAL = ["质疑", "批判", "不对", "不是", "拍脑袋", "没道理", "胡说", "乱来", "拒绝", "反对"];
@@ -81,11 +85,13 @@ function detectMetaJump(producer, sessionContext = "") {
 		// 过度批判抑制（v12）：短执行/状态更新类产出 → 用户短确认习惯优先，不触发 method-critique
 		if (rule.type === "method-critique" && shortExec) continue;
 		// v22：topic-jump 需无强批判——用户先批判（方法/设计批判已命中、明确否定、产出自问质疑）时不触发话题跳跃
+		// v24：smoke-test-feedback 优先——实现/修复/构建类产出（已命中冒烟测试）不触发 topic-jump（用户测试产物反馈 bug，而非跳向新关切）
 		if (rule.type === "topic-jump") {
 			const hasCritique = hits.some((h) => h.type === "method-critique" || h.type === "design-philosophy");
 			const hardCritical = TOPIC_JUMP_CRITICAL.some((w) => text.includes(w));
 			const producerCritical = /(为什么|为何)/.test(text);
-			if (hasCritique || hardCritical || producerCritical) continue;
+			const smokeHit = hits.some((h) => h.type === "smoke-test-feedback");
+			if (hasCritique || hardCritical || producerCritical || smokeHit) continue;
 		}
 		let hit = false;
 		for (const kw of rule.produceKeywords || []) {

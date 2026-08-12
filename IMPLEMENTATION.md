@@ -894,3 +894,22 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 **验证**：demo 全 PASS（16.5c 3 项自检全过）；真实 --predict：topic-jump 命中 21/101、21 行全含候选字段、predictFrame 含 v23 规则（"必须给出 1-2 个最可能的具体跳转候选"）+ 边界规则（"禁止复述"）；候选样本"审计, 测试, 会话, 代码, 数据"（领域词优先）。行大小 avg 4.2KB/max 5.0KB（目标内）。
 
 **目标**：v23 judge 轮 mean ≥69 且 mis ≤11%（合并 v18 mean 与 v22 mis 优势）。
+
+## v24：train-only 画像 + 冒烟测试反馈（测量可信度 + 用户洞察）
+
+### A. train-only 画像（测量可信度，消除同源偏差）
+- `buildUserProfile(sessionsDir, {cutoffTs})`：cutoffTs 过滤后只统计时间序切分点之前的配对（`trainPairs`），reactionStats/L0/维度/领域全部基于 train；返回 `provenance {trainOnly, trainN, totalN, cutoffTs}`。
+- `runBacktest` 计算 `cutoffTs = train 最后一个配对 ts`；`run-backtest-real.js --predict/--judge` 传 cutoffTs 给 buildUserProfile 并打印 provenance。
+- 段内未来泄漏修复：`summarizeSessionChain(chain, maxSegments, cutoffTs)` 只保留段内配对 ts < cutoffTs 的段；`chainSummaryOf(sessionId, cutoff)` 带 cutoff 缓存键。
+- 实测：画像来源 1010 → 807（train-only），验证组 203 配对不再参与画像。
+- 诚实标注：静态档案（8层/维度/批判跳跃，outputs/user-*.json）仍基于全部会话——provenance 打印残余同源偏差声明。
+
+### B. 冒烟测试反馈（用户洞察：'为什么有两个地图控件' = 冒烟测试反馈，非发散跳跃）
+- `META_JUMP_RULES` 新增 `smoke-test-feedback` 类型：produceKeywords = 实现/修复/重构/迁移/构建/发布/落地/已实现/已修复/完成交付 等。
+- `detectMetaJump`：smoke-test 命中时**抑制 topic-jump**（实现类产出 → 用户测试产物反馈 bug，而非跳向新关切）；调研/结论类（无实现词）仍走 topic-jump。
+- `emitPredictInput` 集成 `smokeTestHint` 字段（predict-input 每行）。
+- 实测：smokeTestHint 40/107 命中；topic-jump 从 21/101（v23）降到 11/107（被抑制）。
+
+### 验证
+- `node demo.js` 全 PASS（新增 2 节：冒烟测试反馈检测 + train-only 画像 cutoffTs 过滤/provenance）。
+- `node run-backtest-real.js --predict`：train-only 画像（807/1010）+ smokeTestHint 40/107 + 行大小 4.2KB（防中断）。

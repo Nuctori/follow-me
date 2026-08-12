@@ -246,12 +246,18 @@ function loadSessionChain(sessionId, chainsDir) {
  * 会话链 → 紧凑摘要（predict 输入注入；优先 thinking，其次段标签+意图）。
  * @param {object|null} chain
  * @param {number} [maxSegments=3]
+ * @param {number|null} [cutoffTs] v24 train-only：仅包含段内配对 ts < cutoffTs 的段（段内未来泄漏修复——
+ *   验证组会话的链只含当前预测之前的段，不含段内未来回复）
  * @returns {string|null}
  */
-function summarizeSessionChain(chain, maxSegments = 3) {
+function summarizeSessionChain(chain, maxSegments = 3, cutoffTs = null) {
 	if (!chain || !Array.isArray(chain.segments) || chain.segments.length === 0) return null;
 	const parts = [];
 	for (const s of chain.segments.slice(0, maxSegments)) {
+		if (cutoffTs != null && Array.isArray(s.qaPairs) && s.qaPairs.length > 0) {
+			const segStart = s.qaPairs[0] && s.qaPairs[0].ts ? s.qaPairs[0].ts : null;
+			if (segStart != null && segStart >= cutoffTs) continue; // 段内未来（含被预测配对）→ 跳过
+		}
 		const think = s.thinking ? `思维: ${String(s.thinking).slice(0, 120)}` : "";
 		const intent = s.intent ? `意图: ${String(s.intent).slice(0, 80)}` : "";
 		parts.push(`[${s.topicLabel || "?"}] ${intent} ${think}`.trim());

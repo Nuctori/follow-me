@@ -164,15 +164,17 @@ function buildUserProfile(sessionsDir, opts = {}) {
 		includeNested: opts.includeNested !== false,
 		includeUnobservable: opts.includeUnobservable !== false, // 画像构建默认用全部配对（含 unobservable 用户表达——扩训练数据）
 	});
-	// 数据清洗（用户决策：98% 建立在数据正确清洗后，避免垃圾进垃圾出）
-	// 默认清洗：仅 clean 配对参与画像/反应统计/维度构建；opts.skipClean=true 可跳过。
-	let profilePairs = pairs;
+	// v24 train-only（测量可信度）：cutoffTs 只统计时间序切分点之前的配对（验证组会话不参与画像，
+	// 消除同源偏差——此前画像含验证组会话文本，follow_me 会话评估虚高 83.7 vs 62.1）
+	const cutoffTs = Number.isFinite(Number(opts.cutoffTs)) ? Number(opts.cutoffTs) : null;
+	const trainPairs = cutoffTs != null ? pairs.filter((p) => !(p.ts >= cutoffTs)) : pairs;
+	let profilePairs = trainPairs;
 	let cleanInfo = null;
 	if (!opts.skipClean) {
 		const { cleanPairs } = require("./dataclean");
-		const res = cleanPairs(pairs);
+		const res = cleanPairs(trainPairs);
 		profilePairs = res.clean;
-		cleanInfo = { total: pairs.length, clean: res.clean.length, cleanRate: Math.round(res.cleanRate * 1000) / 1000, counts: res.counts };
+		cleanInfo = { total: trainPairs.length, clean: res.clean.length, cleanRate: Math.round(res.cleanRate * 1000) / 1000, counts: res.counts };
 	}
 	// 1. L0 品味条目：从用户回复提取信号（extractSignals），按 key 累积证据数
 	const l0 = new Map();
@@ -261,7 +263,23 @@ function buildUserProfile(sessionsDir, opts = {}) {
 			dimensions = []; // 维度发现失败不阻断画像
 		}
 	}
-	return { l0Entries, reactionStats, styleNotes, dominantTopics, dimensions, pairCount: profilePairs.length, badLines: badTotal, cleanInfo };
+	return {
+		l0Entries,
+		reactionStats,
+		styleNotes,
+		dominantTopics,
+		dimensions,
+		pairCount: profilePairs.length,
+		badLines: badTotal,
+		cleanInfo,
+		// v24 train-only provenance（诚实标注测量口径）：trainOnly=是否用切分点过滤、trainN/totalN=过滤前后配对数
+		provenance: {
+			trainOnly: cutoffTs != null,
+			trainN: trainPairs.length,
+			totalN: pairs.length,
+			cutoffTs,
+		},
+	};
 }
 
 /** FR-22 补充：画像 → 紧凑文本摘要（predict-input 的 userModelSummary） */
@@ -511,9 +529,9 @@ function selectTau(train, fallback) {
     const advGuidAcc = advGuidN > 0 ? advGuidC / advGuidN : 0;
     const passAcc = passN > 0 ? passC / passN : 0;
     const score = Math.min(advGuidAcc, passAcc);
-    if (score > best.acc) best = { tau, acc: score };
-  }
-  return best.tau;
+		if (score > best.acc) best = { tau, acc: score };
+	}
+	return best.tau;
 }
 
 /**
@@ -534,6 +552,9 @@ function runBacktest(opts) {
 	const test = pairs.slice(splitAt);
 	if (train.length === 0 || test.length === 0)
 		return { total: pairs.length, error: "split empty" };
+	// v24 train-only：cutoff = 最后一个 train 配对的 ts（验证组配对 ts >= cutoffTs——
+	// 画像/链只统计 cutoffTs 之前的配对，消除同源偏差）
+	const cutoffTs = train.length > 0 && Number.isFinite(train[train.length - 1].ts) ? train[train.length - 1].ts : null;
 
 	// 数据组：构建模型（种子证据 + 定期重建模拟 FR-19 + 对抗/引导分类器学习）
 	const store = new IntentStore(
@@ -649,13 +670,14 @@ function runBacktest(opts) {
 	const jumpProfile = loadJumpProfile();
 	// 会话链抽象（用户决策：会话 → 链，逐层抽象，预测时注入相关链供 AI 参考思维模式）
 	const chainsDir = opts.chainsDir || path.join(process.cwd(), "chains");
-	const chainCache = new Map(); // sessionId -> 链摘要（避免重复读文件）
-	const chainSummaryOf = (sessionId) => {
+	const chainCache = new Map(); // sessionId|cutoff -> 链摘要（避免重复读文件）
+	const chainSummaryOf = (sessionId, cutoff = null) => {
 		if (!sessionId) return null;
-		if (!chainCache.has(sessionId)) {
-			chainCache.set(sessionId, summarizeSessionChain(loadSessionChain(sessionId, chainsDir), 3));
+		const key = `${sessionId}|${cutoff ?? ""}`;
+		if (!chainCache.has(key)) {
+			chainCache.set(key, summarizeSessionChain(loadSessionChain(sessionId, chainsDir), 3, cutoff));
 		}
-		return chainCache.get(sessionId);
+		return chainCache.get(key);
 	};
 	let predictRows = null;
 	let predictById = null;
@@ -739,23 +761,24 @@ function runBacktest(opts) {
 			const jumpChains = jumpChainMatch(String(p.topic || ""), jumpProfile, 3);
 			// 会话链（用户决策：会话抽象成链，预测注入相关链供 AI 参考思维模式）：
 			// sessionChain = 当前预测所在会话的链摘要；relatedChains = RAG 相关历史配对所在会话的思维链摘要
-			const sessionChain = chainSummaryOf(p.sessionId) || "本会话未抽象";
+			// v24 train-only：cutoffTs 过滤段内未来（验证组会话链只含当前预测之前的段）
+			const sessionChain = chainSummaryOf(p.sessionId, cutoffTs) || "本会话未抽象";
 			const relatedChainParts = [];
 			for (const r of related) {
-				const cs = chainSummaryOf(r.sessionId);
+				const cs = chainSummaryOf(r.sessionId, cutoffTs);
 				if (cs) relatedChainParts.push(`[#${r.rank} 会话链] ${cs}`);
 			}
 			// 采纳执行模式（v13：采纳习惯学习 + 阈值放宽——v12 分析 adoptExecHint 16/107 太保守，
 			// 用户'好，继续'/'列出了全部执行'类采纳+指令场景未识别；metaCritique 命中才阻止）
 			const metaJump = detectMetaJump(String(p.topic || ""), sessionContext || "");
+			// v24：冒烟测试反馈（用户洞察——实现类产出 → 用户测试产物并反馈 bug，可预测流程模式；
+			// metaJump 已含 smoke-test-feedback 类型，此布尔字段供统计与 PREDICT_FRAME 明确引用）
+			const smokeTestHint = metaJump.some((m) => m.type === "smoke-test-feedback");
 			// v23：topic-jump 候选话题（具体跳转候选——画像主导领域 + relatedHistory 主题；
 			// 让预测从"会跳向新关切"方向升级为"方向 + 最可能的具体话题"，judge partially→consistent）
 			const topicJumpCandidates = metaJump.some((m) => m.type === "topic-jump")
 				? buildTopicJumpCandidates(related, opts.userProfile && opts.userProfile.dominantTopics)
 				: "";
-			// v22：topic-jump 话题跳跃检测命中率统计（producer 为完成/解决/结论类且无强批判）
-			topicJumpStat.total += 1;
-			if (metaJump.some((m) => m.type === "topic-jump")) topicJumpStat.hit += 1;
 			// v15：短确认习惯检测收紧——近因（会话上下文最后 120 字符）+ 独立词（'好'前后非中文/字母/数字，
 			// 避免 v14 '好'子串误伤：'不好'/'对得起'等任意位置命中）
 			const ctxTail = (sessionContext || "").slice(-120);
@@ -815,6 +838,9 @@ function runBacktest(opts) {
 					dimLayer: JSON.stringify(dimLayerInfo).slice(0, 200),
 					jumpChains: JSON.stringify(jumpChains).slice(0, 200),
 					metaJump: JSON.stringify(metaJump).slice(0, 200),
+					smokeTestHint: smokeTestHint
+						? `冒烟测试反馈（v24：产出为实现/修复/构建类 → 用户会测试产物并反馈发现的 bug/问题——预测 guidance/minor 方向，具体 bug 不可预测靠暴露）`
+						: "",
 					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行模式：${String(adoptExec.basis).slice(0, 150)}` : "",
 					userModelSummary: String(userModelSummary || "").slice(0, 360),
 					profileSummary: String(structuredSummary || userModelSummary || "").slice(0, 260),
