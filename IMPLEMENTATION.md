@@ -776,3 +776,11 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 5. 三维子分落地：consistency = 0.5·match + 0.3·followup + 0.2·answer——followup 评分追问本身质量（痛点×必要性，数学维度），answer 评分用户回复可靠性（空/steering 降权）。
 
 **使用协议（写死防复发）**：每次 judge 轮次必须 (a) 用 docs/judge-template.md 模板（含锚点注入段）；(b) 输出带 anchorVersion 标记；(c) 每轮跑双评 κ 抽查（κ<0.6 该轮指标不可作收敛依据）；(d) 跨轮比较只允许同锚点版本。指标以"同锚点版本下的 v11-config"为回归基线。
+
+## 评分公式修正（anchors-v1-fixed）
+
+**发现**（锚点协议稳定化后）：三维公式 0.5·match+0.3·followup+0.2·answer 对非追问预测（accept/minor，followupScore=0）结构性惩罚——consistency 上限 62.5，逐字命中"好，继续"也被压到 misaligned 边界。
+
+**修正**：src/scoremath.js 新增 synthesizeConsistency——followupScore=0/null（非追问预测）→ consistency=matchScore（followup 权重并入 match）；追问预测 → 原公式。src/backtest.js readJudgeOutput 读行含三维子分时按修正公式重算（verdict 缺省按重算值推断）；docs/judge-template.md 同步；run-backtest-real.js --score 输出标注 formula=anchors-v1-fixed。
+
+**稳定测量结论**：锚点协议下 v11 配置真实基线 = 58.6/21.3%（修正公式后；v11 当年宽松评分 74.8 为 judge 宽松度虚高）；v11-v16 微调波动主因 = 测量噪声（同配置 v11/v16 宽松 judge 差 30 分）。v12-v15 微调（adoptExec/contextJump/句式）经确认净负收益，已回退保留 metaJump。

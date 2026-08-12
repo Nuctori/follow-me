@@ -9,7 +9,7 @@ const { IntentStore } = require("./store");
 const { extractQAPairs, extractSignals } = require("./extractor");
 const { predict, isGap } = require("./predictor");
 const { learnNaiveBayes, DEFAULT_TAU } = require("./classifier");
-const { learnQuestionEIG } = require("./scoremath");
+const { learnQuestionEIG, synthesizeConsistency } = require("./scoremath");
 const { buildDimensions } = require("./dimensions");
 const { computeInfoScore } = require("./infodim");
 const { buildHistoryIndex, retrieveRelated } = require("./rag");
@@ -948,12 +948,26 @@ function readJudgeOutput(file) {
 	const verdictDist = {};
 	const bySession = {};
 	for (const r of rows) {
-		const c = Number(r.consistency);
+		// anchors-v1-fixed：行含三维子分时按修正公式重算 consistency
+		// （非追问预测 followupScore=0/null → consistency=matchScore，避免结构性压分）
+		let c = Number(r.consistency);
+		let recomputed = false;
+		if (r.matchScore != null && Number.isFinite(Number(r.matchScore))) {
+			c = synthesizeConsistency(r.matchScore, r.followupScore, r.answerExpectationScore);
+			if (c === null) c = Number(r.consistency);
+			else recomputed = true;
+		}
 		if (!Number.isFinite(c)) continue;
 		sum += c;
 		n += 1;
-		const v =
-			r.verdict || (c > 80 ? "consistent" : c >= 50 ? "partially-aligned" : "misaligned");
+		// anchors-v1-fixed：重算过 consistency 的行，verdict 也按重算值推断（旧公式 verdict 已过时）
+		const v = recomputed
+			? c > 80
+				? "consistent"
+				: c >= 50
+					? "partially-aligned"
+					: "misaligned"
+			: r.verdict || (c > 80 ? "consistent" : c >= 50 ? "partially-aligned" : "misaligned");
 		verdictDist[v] = (verdictDist[v] || 0) + 1;
 		const s = r.sessionId || "?";
 		bySession[s] = bySession[s] || { sum: 0, n: 0 };

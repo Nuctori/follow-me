@@ -1286,6 +1286,24 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	);
 }
 
+// ---- 评分合成 anchors-v1-fixed：非追问预测不结构性压分 ----
+{
+	const { synthesizeConsistency } = require("./src/scoremath");
+	// 非追问预测（followupScore=0）：consistency = matchScore
+	const nonGuidance = synthesizeConsistency(85, 0, 60);
+	assert.strictEqual(nonGuidance, 85, `非追问预测 consistency=matchScore（got ${nonGuidance}）`);
+	// followupScore null/缺失 同规则
+	assert.strictEqual(synthesizeConsistency(62, null, 50), 62, `followup=null → matchScore（got ${synthesizeConsistency(62, null, 50)}）`);
+	// 追问预测：原公式 0.5·match+0.3·followup+0.2·answer
+	const guidance = synthesizeConsistency(85, 70, 60);
+	assert.strictEqual(guidance, Math.round((0.5 * 85 + 0.3 * 70 + 0.2 * 60) * 10) / 10, `追问预测原公式（got ${guidance}）`);
+	// matchScore 非法 → null
+	assert.strictEqual(synthesizeConsistency("abc", 0, 50), null, `非法 match → null`);
+	console.log(
+		`PASS  synthesizeConsistency: 非追问=${nonGuidance}(=match) 追问=${guidance}(原公式) null=${synthesizeConsistency("abc", 0, 50)}`,
+	);
+}
+
 // ---- 统计信号自检（去模式匹配化：权重来自语料统计，非词表命中）----
 {
 	const { trainModel, questionProb, commandProb } = require("./src/statsig");

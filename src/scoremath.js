@@ -305,6 +305,25 @@ function answerQuality(reply, producer) {
 }
 
 /**
+ * 评分合成：consistency 由三维子分合成（anchors-v1-fixed）
+ * 非追问预测（followupScore 缺失或 ≤0）→ consistency = matchScore（followup 权重并入 match，
+ * 避免 0.5·match+0.3·0+0.2·answer 结构性压分——逐字命中'好，继续'也会被压到 misaligned 边界）
+ * 追问预测 → 原公式 0.5·match + 0.3·followup + 0.2·answer
+ * @param {number|string} matchScore 0-100
+ * @param {number|string|null} followupScore 0-100；非追问预测为 0 或 null
+ * @param {number|string|null} answerExpectationScore 0-100
+ * @returns {number|null} consistency 0-100
+ */
+function synthesizeConsistency(matchScore, followupScore, answerExpectationScore) {
+	const m = Number(matchScore);
+	if (!Number.isFinite(m)) return null;
+	const f = Number(followupScore);
+	if (!Number.isFinite(f) || f <= 0) return Math.round(m * 10) / 10;
+	const a = Number.isFinite(Number(answerExpectationScore)) ? Number(answerExpectationScore) : 0;
+	return Math.round((0.5 * m + 0.3 * f + 0.2 * a) * 10) / 10;
+}
+
+/**
  * 评分应用：对每个预测算 composite（含第 3 维回答质量权重）
  * @param {Array} rows 合并后的行：{id, predictedIntent, intentCategory, consistency, infoScore, relatedHistory, reply, producer}
  * @param {object} [opts] {concerns, historyOf}
@@ -344,4 +363,4 @@ function evaluatePredictions(rows, opts = {}) {
   return out;
 }
 
-module.exports = { eigScore, learnQuestionEIG, typeKey, eigForType, entropy, painPoint, answerQuality, evaluatePredictions, buildConcernProfile, extractKeywords };
+module.exports = { eigScore, learnQuestionEIG, typeKey, eigForType, entropy, painPoint, answerQuality, evaluatePredictions, synthesizeConsistency, buildConcernProfile, extractKeywords };

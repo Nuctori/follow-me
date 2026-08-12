@@ -31,6 +31,7 @@
    空回复或 steering/自动化消息给 0——低质量回答的配对必须降权）
 
 consistency = 0.5·matchScore + 0.3·followupScore + 0.2·answerExpectationScore
+**（anchors-v1-fixed 修正：非追问预测 followupScore=0 或 null → consistency = matchScore，followup 权重并入 match——原公式对 accept/minor 类结构性压分，逐字命中"好，继续"也被压到 misaligned 边界；合成统一由 src/scoremath.js synthesizeConsistency 执行，readJudgeOutput 读回时按三维子分重算）**
 
 verdict 由 consistency 映射：
   consistent（>80）/ partially-aligned（50-80）/ misaligned（<50）

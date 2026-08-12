@@ -243,6 +243,7 @@ if (chainsMode) {
 	const observableRate = rows.length ? Math.round((1 - unobservableCount / rows.length) * 1000) / 1000 : null;
 	const report = {
 		mode: "EIG+PMI 数学评分 + 回答质量权重（第 3 维）",
+		formula: "anchors-v1-fixed",
 		versions: { pred: predVer, judge: judgeVer },
 		inputs: {
 			predictInput: path.join(outDir, "predict-input.jsonl"),
@@ -285,9 +286,6 @@ if (chainsMode) {
 		},
 		guidance: {
 			n: gRows.length,
-			necessityMean: avg(necs),
-			necessityValues: [...new Set(necs)],
-			painMean: avg(pains),
 			valueMean: avg(vals),
 			painHitRate: gRows.length ? Math.round((gRows.filter((r) => r.pain.pain > 0).length / gRows.length) * 100) / 100 : null,
 		},
