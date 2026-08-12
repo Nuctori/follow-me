@@ -210,6 +210,7 @@ Cold-start keyword scoring + per-user naive Bayes (trained by `buildProfile` fro
 | v24 | train-only honest baseline + smoke-test feedback modeling | 65.5/8.6% (honest) |
 | v25-v26 | **Question effectiveness**: stop detection + closing mode (accept + additions) | 66.7/6.3% |
 | v27 | **Direction + candidate generalization** (pain-point direction + most likely specific point) | **mis 5.6% / goal-achievement 69.8** |
+| v28 | **Loop closure**: autonomy auto-adjust = f(gap rate, hysteresis 3×<0.2 up / 1×>0.4 down) + per-user EIG table + parameter-free retraining | feature release; metrics remain v27 (§6) until v29 measurement |
 
 ---
 
