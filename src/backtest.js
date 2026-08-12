@@ -29,7 +29,7 @@ const PREDICT_FRAME = `预测边界规则（最高优先，违反即错位）：
 元层跳转优先规则（v11，最高优先级）：当 metaJump 字段非空时（producer/上下文命中元层跳转方向），用户高概率不顺着产出内容走，而是跳向这些方向——(a) method-critique：产出为设计/方案/框架/维度类 → 预测用户会批判方法论（'不能拍脑袋'、'维度要从真实数据推导'，质疑维度来源/推导依据），预测 guidance 或 major-change 批判；(b) process-challenge：含阻塞/等待/无法中断/为什么语境 → 预测用户质问工作流行为（'为什么阻塞等待'），预测 guidance 方向而非内容话题；(c) new-directive：产出为完成/总结/清单类 → 预测用户下达新指令/授权（预算/范围/新任务），预测 accept 接收+新指令 或 guidance 方向；(d) tool-operation：含 subagent/中断/查看/如何语境 → 预测用户转向工具操作疑问。
 方向优先规则（v11）：无法可靠预测具体话题时（信息不足 infoScore low、或元层跳转风险高），预测 guidance（'用户会追问或转向新关切'）方向即可——不要硬猜具体 minor 修改话题（v10 教训：26 例 misaligned 中过半是'猜具体话题 vs 用户实际跳转'）；具体话题预测仅在 infoScore mid/high 且相关历史（relatedHistory）强相关时输出。
 短接受识别（v11）：priorUserReaction/会话链显示用户有短确认习惯（'好'/'继续'/'，继续'）且当前产出无批判性关切时，accept/minor-change 置信可高于 acceptPrior 基线（用户短确认 = 放行，不应预测为追问）。
-行为切换优先规则（v17，behaviorSwitch 字段非空时最高优先）：用户行为模式可能在轮次间切换（锚点协议稳定测量下主要失分）——(a) blocked-query：产出含流程异常语境（超时/强制通知/阻塞）且审计/验证流程相关 → 预测用户质问工作流行为（'为什么最后一步 300s 超时，不是应该 180 秒强制通知'），预测 guidance 方向（质问流程）而非内容话题；(b) sleep-delegate：上下文显示长程委托习惯（/goal/睡觉/发布了喊我）且产出为收口类 → 预测 accept 接收 + 长时程自主委托指令；(c) accept-to-critique：产出为收口/完成类且上下文含批判检查句式（足够/优雅/完备/干净）→ 预测用户验收前转向独立审计/批判检查（'交叉审计是否足够简单优雅完备'），预测 guidance 或 minor-change 批判检查而非直接 accept；(d) question-to-accept：连续追问前史（guidSeen≥2）+ 收口类产出 → 预测用户切换为'接受 + 下达具体新指令'（'好，写一万行 go 用例做对比'），预测 accept 接收 + 新指令（歧义时倾向 guidance）。行为切换命中时，预测必须落在切换后的行为模式上，不得沿用上一轮的行为模式。`;
+行为切换优先规则（v17，behaviorSwitch 字段非空时最高优先；v20 接受类整体保守化——新档案中的接受/委托条目仅作参考，必须满足触发条件才可 accept，不得仅因画像含'长程委托/接受'倾向就直接预测 accept）：用户行为模式可能在轮次间切换（锚点协议稳定测量下主要失分）——(a) blocked-query：产出含流程异常语境（超时/强制通知/阻塞）且审计/验证流程相关 → 预测用户质问工作流行为（'为什么最后一步 300s 超时，不是应该 180 秒强制通知'），预测 guidance 方向（质问流程）而非内容话题；(b) sleep-delegate（v20 保守触发，仅当 behaviorSwitch 证据标注'保守触发'时）：强收口（明确完成/发布/验收 + 无未决项）+ 会话上下文真长程委托信号（/goal/睡觉/发布了喊我/无人值守）+ 无质问语境 + 历史接受 ≥2 → 才预测 accept 接收 + 长时程自主委托指令；producer 含问题/指令/追问语境（用户上轮是提问）或上下文有质问词（怎么/能否/为什么/吗/？）→ 不触发，不得预测 accept；(c) accept-to-critique：产出为收口/完成类且上下文含批判检查句式（足够/优雅/完备/干净）→ 预测用户验收前转向独立审计/批判检查（'交叉审计是否足够简单优雅完备'），预测 guidance 或 minor-change 批判检查而非直接 accept；(d) question-to-accept：连续追问前史（guidSeen≥2）+ 收口类产出 → 预测用户切换为'接受 + 下达具体新指令'（'好，写一万行 go 用例做对比'），预测 accept 接收 + 新指令（歧义时倾向 guidance）。行为切换命中时，预测必须落在切换后的行为模式上，不得沿用上一轮的行为模式。`;
 
 /** Wilson score 下界（95%） */
 function wilsonLower(p, n) {
@@ -635,7 +635,7 @@ function runBacktest(opts) {
 			.slice(-3)
 			.map(
 				(h, i) =>
-					`[历史上下文·轮次 ${histStart + i + 1}（此前的对话轮次，仅参考用户风格与反应模式；预测必须针对当前 producer 本轮内容，禁止复述本段用户回应）]\n[产出] ${String(h.topic || "").slice(0, 150)}\n[用户回应] ${String(h.reply || "").slice(0, 150)}`,
+					`[历史轮次 ${histStart + i + 1}（仅风格参考，勿复述）]\n[产出] ${String(h.topic || "").slice(0, 60)}\n[用户回应] ${String(h.reply || "").slice(0, 60)}`,
 			)
 			.join("\n");
 		hist.push({ topic: p.topic, reply: p.reply });
@@ -744,40 +744,39 @@ function runBacktest(opts) {
 				guidSeen: st.guid,
 				acceptSeen: st.pass,
 				advSeen: st.adv,
-			});
+			}, strongClose);
 			behaviorSwitchStat.total += 1;
 			if (behaviorSwitch.hit) behaviorSwitchStat.hit += 1;
 			predictLines.push(
 				JSON.stringify({
 					id: pairId,
-					producer: String(p.topic || "").slice(0, 1200),
+					producer: String(p.topic || "").slice(0, 200),
 					sessionContext: sessionContext || "",
-					sessionChain,
-					relatedChains: relatedChainParts.join("\n") || "",
+					sessionChain: String(sessionChain || "").slice(0, 200),
+					relatedChains: relatedChainParts.join("\n").slice(0, 250) || "",
 					relatedHistory: related.length
-						? related.map((r) => `[#${r.rank}] 此前产出: ${r.producerSnippet}\n    用户当时回应: ${r.userReply}`).join("\n")
+						? related.slice(0, 2).map((r) => `[#${r.rank}] 产出: ${String(r.producerSnippet || "").slice(0, 80)}\n  回应: ${String(r.userReply || "").slice(0, 40)}`).join("\n")
 						: "",
-					profile8L: profile8Summary,
-					dimLayer: JSON.stringify(dimLayerInfo),
-					jumpChains: JSON.stringify(jumpChains),
-					metaJump: JSON.stringify(metaJump),
-					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行模式：${adoptExec.basis}` : "",
-					userModelSummary,
-					profileSummary: structuredSummary || userModelSummary,
+					profile8L: String(profile8Summary || "").slice(0, 200),
+					dimLayer: JSON.stringify(dimLayerInfo).slice(0, 200),
+					jumpChains: JSON.stringify(jumpChains).slice(0, 200),
+					metaJump: JSON.stringify(metaJump).slice(0, 200),
+					adoptExecHint: adoptExec && adoptExec.hit ? `采纳执行模式：${String(adoptExec.basis).slice(0, 150)}` : "",
+					userModelSummary: String(userModelSummary || "").slice(0, 360),
+					profileSummary: String(structuredSummary || userModelSummary || "").slice(0, 260),
 					infoScore: info.score,
 					infoComponents: info.components,
-					infoComponents: info.components,
-					infoEvidence: info.evidence,
-					predictFrame: PREDICT_FRAME,
-					thinkingProfile,
+					infoEvidence: String(info.evidence || "").slice(0, 120),
+					predictFrame: PREDICT_FRAME.slice(0, 450),
+					thinkingProfile: String(thinkingProfile || "").slice(0, 200),
 					acceptPrior,
-					directCmdHint,
-					questionHint,
-					contextJumpHint: contextJumpHintRef,
-					phraseHints: phraseHintsRef,
+					directCmdHint: String(directCmdHint || "").slice(0, 150),
+					questionHint: String(questionHint || "").slice(0, 150),
+					contextJumpHint: String(contextJumpHintRef || "").slice(0, 150),
+					phraseHints: String(phraseHintsRef || "").slice(0, 150),
 					version: "v11-config",
 					strongClose: strongClose ? "强收口（明确完成信号）" : "",
-					behaviorSwitch: behaviorSwitch.hit ? `${behaviorSwitch.switchType}：${behaviorSwitch.evidence}` : "",
+					behaviorSwitch: behaviorSwitch.hit ? `${String(behaviorSwitch.switchType).slice(0, 60)}：${String(behaviorSwitch.evidence).slice(0, 110)}` : "",
 					priorUserReaction: `advSeen=${st.adv},guidSeen=${st.guid},acceptSeen=${st.pass},stage=${(st.idx / Math.max(1, sessTotal[p.sessionId] || 1)).toFixed(2)}`,
 					sessionId: p.sessionId,
 					ts: p.ts,

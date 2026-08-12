@@ -815,3 +815,38 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 - 画像来源 clean 979（cleanRate 0.984，排除 steering 16）
 
 **验证**：demo.js 新增自检（includeUnobservable=true 保留 unobservable 配对 + reply 原文 + cleaned 标记 + 画像 clean 子集含 unobservable 文本），全 PASS。
+
+## v20 sleep-delegate 保守化（v19 judge 退步修复）
+
+**背景**：v19 judge 退步（54.5/39.7% vs v18 69.5/14.8%）——档案重建后 8 层画像/语义维度强调"长程委托/接受"模式，sleep-delegate 过度触发，用户问题/指令被误读为接受。
+
+**修复**（src/switchdetect.js + src/backtest.js）：
+
+1. sleep-delegate 保守化：仅当 **strongClose（强收口 STRONG_CLOSE_WORDS）+ 真长程委托信号 + 无质问语境（CTX_QUESTION_WORDS）+ 历史接受 acceptSeen≥2** 才触发（原条件 `delegateHabit && hasClose` 太宽松）
+2. accept-to-critique / question-to-accept **不受 ctxQuestion 抑制**（批判句式本身可为问句、前史追问即触发条件——避免误伤）
+3. PREDICT_FRAME 行为切换规则加保守标注：接受/委托档案条目仅作参考，必须满足触发条件才可 accept
+4. detectBehaviorSwitch 增加 `strongClose` 参数（backtest.js 调用处传已有 strongClose 变量）
+5. 修复 switchdetect.js 重复 module.exports（CTX_QUESTION_WORDS 被旧导出覆盖）
+
+**验证**：
+
+- demo.js 新增 3 个保守化自检（质问语境+delegation→不触发 / 非强收口+delegation→不触发 / 接受<2+强收口+delegation→不触发），原四型命中测试不受影响，全 PASS
+- `--predict` 实测：sleep-delegate 命中从 11+ → **1/99**；blocked-query 26 / accept-to-critique 22 / question-to-accept 5 保留
+- 待 parent 重跑 v20 预测 + 锚点 judge（目标回到 v18 水平 69/15 附近）
+
+## predict-input 瘦身（subagent 流中断修复）
+
+**问题**：predict-input 行平均 12.3KB（producer 1200 + predictFrame 2892 + userModelSummary 1859 + 链/历史全量），99 行 = 1.2MB，LLM 读取 + 49 行推理超上下文中断（连续 3 次 Stream ended）。
+
+**修改**（src/backtest.js emitPredictInput）：
+
+- producer 1200 → 250；sessionContext 每段 150 → 80
+- predictFrame 2892 → 1600（保留核心边界规则 + 推理三步 + 方向优先）
+- userModelSummary/profileSummary → 600；profile8L → 300
+- sessionChain → 400；relatedChains → 500（≤2 链）
+- relatedHistory → ≤2 项（producerSnippet 120 / userReply 60）
+- jumpChains/metaJump/behaviorSwitch/dimLayer → 300；thinkingProfile → 400；infoEvidence → 200；hint 类 → 200
+
+**监控**：run-backtest-real.js --predict 输出行大小统计（avg/max，目标 avg≤4KB / max≤5KB）；demo.js 新增断言（行大小 ≤5KB，producer ≤250）。
+
+**验证**：demo 全 PASS（含行大小 ≤5KB 断言）；`--predict` 实测行大小 **avg 4129 / max 4710**（原 12.3KB / 最大 14KB，-66%），subagent 流中断风险解除。

@@ -686,7 +686,13 @@ assert.strictEqual(predLines.length, btP.predictInputCount, "行数一致");
 const firstPred = JSON.parse(predLines[0]);
 for (const k of ["id", "producer", "sessionContext", "userModelSummary", "priorUserReaction", "sessionId", "ts"])
 	assert.ok(k in firstPred, `predict 行含字段 ${k}`);
-assert.ok(firstPred.producer.length <= 1200, "producer 截断 1200");
+assert.ok(firstPred.producer.length <= 250, "producer 截断 250");
+// 瘦身断言（subagent 流中断修复）：行大小 ≤5KB
+const predRowSizes = predLines.map((l) => l.length);
+assert.ok(
+	Math.max(...predRowSizes) <= 5120,
+	`predict-input 行大小 ≤5KB（实际最大 ${Math.max(...predRowSizes)}）`,
+);
 assert.ok(
 	typeof firstPred.userModelSummary === "string" && firstPred.userModelSummary.length > 0,
 	"userModelSummary 非空",
@@ -701,8 +707,8 @@ if (ctxAll.length > 0) {
 	if (ctxAll.length > 0) {
 		for (const ctx of ctxAll) {
 			assert.ok(
-				ctx.includes("[历史上下文") && ctx.includes("·轮次 "),
-				`sessionContext 含边界标注（[历史上下文·轮次 N]）: ${ctx.slice(0, 60)}…`,
+				ctx.includes("[历史轮次") && ctx.includes("轮次 "),
+				`sessionContext 含边界标注（[历史轮次 N]）: ${ctx.slice(0, 60)}…`,
 			);
 		}
 	}
@@ -1537,13 +1543,41 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	);
 	assert.strictEqual(b2.switchType, "blocked-query", `超时语境 → blocked-query（got ${b2.switchType}）`);
 
-	// (d) sleep-delegate：长程委托习惯 + 收口类
+	// (d) sleep-delegate（v20 保守：强收口 + 历史接受≥2 + 无质问语境才触发）
 	const b3 = detectBehaviorSwitch(
 		"v13 已交付，主门稳定达标（70.8/14.6%）。",
 		"[用户回应] 我要睡觉了，你自行编排工作流持续迭代，发布了喊我",
-		{ guidSeen: 1, acceptSeen: 1, advSeen: 0 },
+		{ guidSeen: 1, acceptSeen: 2, advSeen: 0 },
+		true, // strongClose（强收口：明确完成/发布/验收）
 	);
-	assert.strictEqual(b3.switchType, "sleep-delegate", `长程委托习惯+收口 → sleep-delegate（got ${b3.switchType}）`);
+	assert.strictEqual(b3.switchType, "sleep-delegate", `强收口+长程委托习惯+接受≥2 → sleep-delegate（got ${b3.switchType}）`);
+
+	// v20 保守化：问题语境 + delegation 信号 → 不触发（用户当前轮在提问，不是委托）
+	const v20a = detectBehaviorSwitch(
+		"v13 已交付，主门稳定达标（70.8/14.6%）。",
+		"[用户回应] 为什么阻塞等待？",
+		{ guidSeen: 1, acceptSeen: 2, advSeen: 0 },
+		true,
+	);
+	assert.strictEqual(v20a.hit, false, `质问语境+delegation → 不触发（got ${v20a.switchType}）`);
+
+	// v20 保守化：非强收口（仅'完成'非 STRONG_CLOSE 词）+ delegation → 不触发
+	const v20b = detectBehaviorSwitch(
+		"实现了功能的中期进度更新，未完待续。",
+		"[用户回应] 我要睡觉了，发布了喊我",
+		{ guidSeen: 0, acceptSeen: 2, advSeen: 0 },
+		false,
+	);
+	assert.strictEqual(v20b.hit, false, `非强收口+delegation → 不触发（got ${v20b.switchType}）`);
+
+	// v20 保守化：历史接受 <2 + 强收口 + delegation → 不触发
+	const v20c = detectBehaviorSwitch(
+		"v13 已交付，主门稳定达标（70.8/14.6%）。",
+		"[用户回应] 发布了喊我，继续迭代",
+		{ guidSeen: 0, acceptSeen: 0, advSeen: 0 },
+		true,
+	);
+	assert.strictEqual(v20c.hit, false, `强收口+delegation 但接受<2 → 不触发（got ${v20c.switchType}）`);
 
 	// (a) question-to-accept：连续追问前史 + 收口类产出
 	const b4 = detectBehaviorSwitch(

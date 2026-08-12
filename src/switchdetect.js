@@ -36,15 +36,22 @@ const DELEGATE_HABIT_WORDS = [
 	"无人值守", "长时程", "持续到",
 ];
 
+/** 上下文质问词（用户当前轮在提问/质疑/追问语境 → 抑制接受类触发；v20 保守化） */
+const CTX_QUESTION_WORDS = [
+	"怎么", "能否", "能不能", "可不可以", "为什么", "为何", "是否", "要不要",
+	"吗", "呢", "？", "?", "如何", "哪些",
+];
+
 /**
  * 检测行为切换模式。
  * @param {string} producer 代理产出文本
  * @param {string} [sessionContext] 会话上下文（历史轮次文本）
  * @param {{advSeen?:number, guidSeen?:number, acceptSeen?:number, stage?:number}} [prior] 会话内先验反应计数
+ * @param {boolean} [strongClose=false] producer 是否为强收口（明确完成/发布/验收信号，STRONG_CLOSE_WORDS）
  * @returns {{switchType:string|null, evidence:string, hit:boolean}}
  *   switchType ∈ {accept-to-critique, blocked-query, question-to-accept, sleep-delegate, null}
  */
-function detectBehaviorSwitch(producer, sessionContext = "", prior = {}) {
+function detectBehaviorSwitch(producer, sessionContext = "", prior = {}, strongClose = false) {
 	const text = String(producer || "");
 	const ctx = String(sessionContext || "");
 	if (!text) return { switchType: null, evidence: "", hit: false };
@@ -54,6 +61,8 @@ function detectBehaviorSwitch(producer, sessionContext = "", prior = {}) {
 	const flowAnomaly = FLOW_ANOMALY_WORDS.some((w) => text.includes(w) || ctx.includes(w));
 	const hasCritique = CRITIQUE_PHRASES.some((w) => text.includes(w) || ctx.includes(w));
 	const delegateHabit = DELEGATE_HABIT_WORDS.some((w) => ctx.includes(w) || text.includes(w));
+	// v20：上下文含质问词（用户当前轮在提问/质疑）→ 抑制接受类触发（用户不是在委托/接受）
+	const ctxQuestion = CTX_QUESTION_WORDS.some((w) => ctx.includes(w));
 
 	// ② blocked-query（最高优先：流程异常语境 → 用户质问工作流行为而非内容）
 	if (flowAnomaly && (text.includes("审计") || text.includes("验证") || text.includes("通知") || text.includes("强制") || ctx.includes("审计"))) {
@@ -64,16 +73,17 @@ function detectBehaviorSwitch(producer, sessionContext = "", prior = {}) {
 		};
 	}
 
-	// ④ sleep-delegate（长程委托习惯 + 完成语境）
-	if (delegateHabit && hasClose) {
+	// ④ sleep-delegate（v20 保守化：仅强收口 + 真长程委托信号 + 无质问语境 + 历史接受 ≥2 才触发）
+	//    v19 教训：旧实现（delegateHabit && hasClose）过度触发——用户问题/指令被误读为接受/委托
+	if (strongClose && delegateHabit && !ctxQuestion && priorN.acceptSeen >= 2) {
 		return {
 			switchType: "sleep-delegate",
-			evidence: `会话上下文显示用户长程委托习惯（/goal/睡觉/发布了喊我/无人值守）且产出为完成/收口类——用户可能布置长时程自主任务（"继续迭代直到喊停"），预测 accept 接收 + 长程委托指令`,
+			evidence: `强收口 + 会话上下文长程委托习惯（/goal/睡觉/发布了喊我/无人值守）且无质问语境（acceptSeen=${priorN.acceptSeen}≥2）——用户可能布置长时程自主任务（"继续迭代直到喊停"），预测 accept 接收 + 长程委托指令（保守触发：缺强收口/有质问/历史接受<2 均不触发）`,
 			hit: true,
 		};
 	}
 
-	// ① accept-to-critique（收口类产出 + 用户批判检查习惯——jumpProfile"完成→审计"模式）
+	// ① accept-to-critique（收口类产出 + 用户批判检查习惯——jumpProfile"完成→审计"模式；批判句式本身可为问句，不受 ctxQuestion 抑制）
 	if (hasClose && hasCritique) {
 		return {
 			switchType: "accept-to-critique",
@@ -82,7 +92,7 @@ function detectBehaviorSwitch(producer, sessionContext = "", prior = {}) {
 		};
 	}
 
-	// ③ question-to-accept（连续追问前史 + 收口类产出 → 切到接受+具体新指令）
+	// ③ question-to-accept（连续追问前史 + 收口类产出 → 切到接受+具体新指令；前史追问即触发条件，不受 ctxQuestion 抑制）
 	if (hasClose && priorN.guidSeen >= 2) {
 		return {
 			switchType: "question-to-accept",
@@ -94,4 +104,4 @@ function detectBehaviorSwitch(producer, sessionContext = "", prior = {}) {
 	return { switchType: null, evidence: "", hit: false };
 }
 
-module.exports = { detectBehaviorSwitch, CLOSE_WORDS, FLOW_ANOMALY_WORDS, CRITIQUE_PHRASES, DELEGATE_HABIT_WORDS };
+module.exports = { detectBehaviorSwitch, CLOSE_WORDS, FLOW_ANOMALY_WORDS, CRITIQUE_PHRASES, DELEGATE_HABIT_WORDS, CTX_QUESTION_WORDS };

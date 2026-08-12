@@ -43,29 +43,37 @@ const predictInput = path.join(outDir, "predict-input.jsonl");
 
 const { pairs, badTotal, layerCounts } = collectQAPairs(sessionsDir, null, {
 	includeNested: true,
+	includeUnobservable: true, // 扩训练数据：unobservable 用户表达也参与清洗统计（画像来源 = 全部用户表达）
 });
 console.error(
 	`[collect] sessionsDir=${sessionsDir} pairs=${pairs.length} badLines=${badTotal} layers=${JSON.stringify(layerCounts)}`,
 );
 
 // FR-23：用户语料样本（供 LLM 语义归纳通道，语义级维度发现的输入）
-// 取样：按时间序去重用户回复（短句/重复跳过），均匀抽样 ≤300 条，每行一条。
+// 取样：基于清洗后 clean 配对（用户决策：98% 建立在数据正确清洗后，避免垃圾进垃圾出），
+// 按时间序去重用户回复（短句/重复跳过），均匀抽样 400-600 条覆盖全量时间范围，每行一条（内部换行折叠为 ⏎）。
 const corpusFile = path.join(outDir, "user-corpus-sample.txt");
 {
+	const { cleanPairs } = require("./src/dataclean");
+	const clean = cleanPairs(pairs).clean;
 	const seen = new Set();
 	const uniq = [];
-	for (const p of pairs.slice().sort((a, b) => a.ts - b.ts)) {
+	for (const p of clean.slice().sort((a, b) => a.ts - b.ts)) {
 		const r = (p.reply || "").trim();
 		if (r.length < 2 || seen.has(r)) continue;
 		seen.add(r);
 		uniq.push(r);
 	}
-	const step = Math.max(1, Math.floor(uniq.length / 300));
-	const sample = uniq.filter((_, i) => i % step === 0).slice(0, 300);
-	fs.writeFileSync(corpusFile, sample.join("\n") + "\n");
-	console.error(`[corpus] ${sample.length} 条用户回复样本 -> ${corpusFile}`);
-	fs.writeFileSync(corpusFile, sample.join("\n") + "\n");
-	console.error(`[corpus] ${sample.length} 条用户回复样本 -> ${corpusFile}`);
+	let step = Math.max(1, Math.ceil(uniq.length / 600));
+	// 均匀采样：始终包含首尾（最新一条用户表达不因偶数步长被丢弃）
+	let sample = uniq.filter((_, i) => i % step === 0 || i === uniq.length - 1);
+	while (sample.length < 400 && step > 1) {
+		step -= 1;
+		sample = uniq.filter((_, i) => i % step === 0 || i === uniq.length - 1);
+	}
+	const lines = sample.map((r) => r.replace(/\n/g, " ⏎ "));
+	fs.writeFileSync(corpusFile, lines.join("\n") + "\n");
+	console.error(`[corpus] ${lines.length} 条 clean 用户回复样本 -> ${corpusFile}（uniq=${uniq.length} step=${step}，目标 400-600）`);
 }
 
 // 数据清洗管线（用户决策：先修数据再谈指标——避免垃圾进垃圾出）
@@ -486,6 +494,16 @@ if (predictMode) {
 				if (sample && sample.thinkingProfile) {
 					console.error(`[predict] thinkingProfile 样本: ${sample.thinkingProfile}`);
 				}
+			}
+		}
+		// 行大小统计（瘦身监控：subagent 流中断源于行过大，目标 avg ≤4KB / max ≤5KB）
+		if (fs.existsSync(predictInput)) {
+			const raw = fs.readFileSync(predictInput, "utf8");
+			const sizes = raw.split("\n").filter((l) => l.trim()).map((l) => l.length);
+			if (sizes.length > 0) {
+				const avg = Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length);
+				const mx = Math.max(...sizes);
+				console.error(`[predict] 行大小: 平均=${avg} 最大=${mx} (n=${sizes.length}，目标 avg≤4KB/max≤5KB)`);
 			}
 		}
 	}
