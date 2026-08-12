@@ -1887,4 +1887,84 @@ assert.ok(isDivergent(null, { id: "d", verdict: "consistent", consistency: 80 })
 	console.log("PASS  painPointCandidates-v27: 方向+候选推广（测试/审计痛点候选 + 历史措辞补充 + 空候选暴露兜底）");
 }
 
+// ===== v28：哲学接线（buildProfile per-user 学习 / goalAchievement 数学模式 / 缺口回路闭合）=====
+section("v28 哲学接线：per-user 管线 + 数学评分 + 回路闭合");
+{
+	const { buildProfile, predictReaction, goalAchievement } = require("./src/index");
+	// --- 1. buildProfile：nb/taste/eigTable/dimensions 全部只来自该用户自身语料 ---
+	const v28Dir = path.join(tmp, "v28-sessions");
+	const v28Lines = [
+		["简洁方案设计：先建模，结构清晰", "我喜欢简洁的代码"],
+		["实现完成，包含测试", "可以，继续"],
+		["要点式交付文档", "别过度设计"],
+		["复杂方案：大量功能模块", "这个太复杂，砍掉"],
+		["CI 全绿，测试全过", "好"],
+		["需求文档", "保持收敛"],
+		["发布计划", "先简化再发布"],
+		["代码实现", "重写这部分"],
+		["文档整理", "验证完再交付"],
+		["架构评审", "坚持可审计性"],
+	];
+	{
+		const d = path.join(v28Dir, "sess-a");
+		fs.mkdirSync(d, { recursive: true });
+		let vts = 1000;
+		fs.writeFileSync(
+			path.join(d, "session.jsonl"),
+			v28Lines
+				.map(([prod, rep]) => {
+					vts += 100;
+					const a = { role: "assistant", content: prod, ts: vts };
+					vts += 100;
+					const u = { role: "user", content: rep, ts: vts };
+					return [JSON.stringify(a), JSON.stringify(u)].join("\n");
+				})
+				.join("\n"),
+			"utf8",
+		);
+	}
+	const bp = buildProfile(v28Dir, { includeUnobservable: true });
+	assert.ok(bp.nb && bp.nb.trained === true, "buildProfile 训练 per-user 分类器（learnNaiveBayes）");
+	assert.ok(bp.taste && Object.keys(bp.taste).length > 0, `buildProfile taste 来自 L0 证据（n=${Object.keys(bp.taste).length}）`);
+	assert.ok(bp.summaryText.includes("L0品味") && !bp.summaryText.includes("冷启动"), "summaryText 来自真实画像而非恒冷启动");
+	assert.ok(bp.eigTable && bp.eigTable.n > 0, "buildProfile 学习 per-user EIG 表");
+	assert.ok(Array.isArray(bp.dimensions) && bp.dimensions.every((d) => Array.isArray(d.words)), "dimensions 来自用户语料聚类（words 形态）");
+	assert.ok(typeof bp.acceptPrior === "number" && bp.acceptPrior >= 0 && bp.acceptPrior <= 1, `acceptPrior 归一化（got ${bp.acceptPrior}）`);
+	assert.ok(bp.profile8L === null && bp.dimLayers === null && bp.critiqueProfile === null, "未显式传档案文件 → 不扫描默认档案（杜绝预设档案泄漏）");
+	console.log(`PASS  buildProfile: nb=${bp.nb.vocabSize}vocab taste=${Object.keys(bp.taste).length} eigN=${bp.eigTable.n} dims=${bp.dimensions.length} prior=${bp.acceptPrior}`);
+	// --- 2. predictReaction 走用户自身模型 ---
+	const prV28 = predictReaction({ producer: "完成重构，测试全绿", profile: bp });
+	assert.ok(REACTION_CLASSES.includes(prV28.intentCategory) || prV28.intentCategory === "missing-info", `predictReaction 类别合法（got ${prV28.intentCategory}）`);
+	assert.ok(typeof prV28.requireExposure === "boolean" && typeof prV28.confidence === "number", "predictReaction 返回置信/暴露布尔");
+	// --- 3. goalAchievement 数学模式：EIG 表接线（不再恒 0） ---
+	const gaV28 = goalAchievement({
+		producer: "完成重构",
+		predictedIntent: "用户会追问测试覆盖是否足够",
+		reply: "测试覆盖够了吗？补 E2E 用例",
+		profile: bp,
+	});
+	assert.ok(typeof gaV28.score === "number" && gaV28.score >= 0 && gaV28.score <= 100, `goalAchievement 分数合法（got ${gaV28.score}）`);
+	assert.ok(gaV28.math && typeof gaV28.math.necessity === "number" && typeof gaV28.math.eigBasis === "string", "goalAchievement math 含 EIG 依据");
+	assert.ok(["advancing", "partial", "not-advancing"].includes(gaV28.verdict), `verdict 合法（got ${gaV28.verdict}）`);
+	console.log(`PASS  goalAchievement: score=${gaV28.score} verdict=${gaV28.verdict} basis=${gaV28.math.eigBasis}`);
+	// --- 4. 缺口回路闭合：basis 回流 + 无参重训 + 任务缺口率 + 自主度自动调节 ---
+	const loopDir = fs.mkdtempSync(path.join(os.tmpdir(), "lantern-loop-"));
+	const loop = new Lantern({ dataDir: loopDir, exposureFloor: 1 });
+	loop.emit({ type: "task-start", goal: "测试回路", acceptance: ["验收"], confirmed: true, ts: 1 });
+	const cp = loop.emit({ type: "checkpoint", topic: "性能优化方案", ts: 2 });
+	const choice = loop.emit({ type: "user-choice", prediction: cp.prediction, label: "major-change", source: cp.source, ts: 3 });
+	assert.ok(choice.type === "mismatch", `缺口检测 mismatch（got ${choice.type}）`);
+	const tasteAfter = loop.store.load().taste;
+	assert.ok(Object.keys(tasteAfter).some((k) => k.startsWith("taste.topic.")), "回流写入 basis 键（topic 派生键兜底）而非无意义切片");
+	const rt = loop.retrainClassifier();
+	assert.ok(rt.trained === true && rt.n > 0, `无参重训（回流配对 n=${rt.n}）`);
+	const dl = loop.emit({ type: "deliverable-done", acceptanceItems: ["验收"], accepted: true, ts: 4 });
+	assert.ok(dl.autoAdjust && typeof dl.autoAdjust.move === "string", "交付返回自主度自动调节结果");
+	const lm = loop.metrics();
+	assert.ok(Array.isArray(lm.taskGapRates) && lm.taskGapRates.length >= 1, "任务缺口率入序列");
+	assert.ok(lm.taskGapRates[lm.taskGapRates.length - 1] === 1, `任务缺口率 = 1（mismatch）（got ${lm.taskGapRates[lm.taskGapRates.length - 1]}）`);
+	assert.ok(loop.autonomy.current === 0, `高缺口率自动降档到 0（got ${loop.autonomy.current}）`);
+	console.log(`PASS  回路闭合: basis 回流 + 无参重训(vocab=${rt.vocabSize}) + 缺口率序列 + 自主度 ${dl.autoAdjust.move}`);
+}
+
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

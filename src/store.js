@@ -41,6 +41,7 @@ class IntentStore {
         facts: {},   // 事实层：永不重建（FR-19）
         taste: {},   // L0 品味轴 {key: {key, value, nEvidence, lastUpdated, evidenceFingerprints[]}}
         classifier: null, // 对抗/引导分类器参数（F-2：生产路径持久化，learnNaiveBayes 产物）
+        recentPairs: [], // v28 回路闭合：用户选择回流累积的 (topic,label) 配对（无参 retrainClassifier 数据源）
         meta: { updatedAt: 0, evidenceCount: 0, rebuildCount: 0 },
       };
     }
@@ -169,6 +170,15 @@ class IntentStore {
   classifier() {
     const d = this.load();
     return d.classifier || null;
+  }
+
+  /** v28 回路闭合：累积用户选择配对 (topic,label) 供无参 retrainClassifier 重训（上限防无界增长） */
+  appendChoicePair(topic, label, ts = Date.now()) {
+    const d = this.load();
+    if (!Array.isArray(d.recentPairs)) d.recentPairs = [];
+    d.recentPairs.push({ topic: String(topic || '').slice(0, 400), label, ts });
+    if (d.recentPairs.length > 2000) d.recentPairs.shift();
+    return this;
   }
 }
 

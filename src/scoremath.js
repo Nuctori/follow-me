@@ -12,54 +12,123 @@ const path = require("path");
 
 /** strength 文本 → 数值权重 */
 function strengthWeight(s) {
-  if (s === "high") return 1.0;
-  if (s === "medium") return 0.7;
-  return 0.4; // low / 默认
+	if (s === "high") return 1.0;
+	if (s === "medium") return 0.7;
+	return 0.4; // low / 默认
 }
 
 const STOPWORDS = new Set([
-  "这个", "那个", "什么", "怎么", "如何", "怎样", "为什么", "能否", "能不能", "要不要", "是否", "是不是",
-  "可以", "一个", "问题", "就是", "我们", "你们", "他们", "这样", "那样", "然后", "而且",
-  "如果", "因为", "所以", "但是", "还是", "以及", "对于", "没有", "不是", "不会", "一直",
-  "一下", "一点", "东西", "情况", "方面", "时候", "现在", "已经", "还是", "看看", "觉得",
-  "还有", "对吧", "呢", "吗", "啊", "呀", "吧", "了", "的", "吗", "我", "你", "他", "它",
-  "用户", "随后", "回复", "回应", "当时", "产出", "追问", "确认", "方案", "会", "这个", "如何",
+	"这个",
+	"那个",
+	"什么",
+	"怎么",
+	"如何",
+	"怎样",
+	"为什么",
+	"能否",
+	"能不能",
+	"要不要",
+	"是否",
+	"是不是",
+	"可以",
+	"一个",
+	"问题",
+	"就是",
+	"我们",
+	"你们",
+	"他们",
+	"这样",
+	"那样",
+	"然后",
+	"而且",
+	"如果",
+	"因为",
+	"所以",
+	"但是",
+	"还是",
+	"以及",
+	"对于",
+	"没有",
+	"不是",
+	"不会",
+	"一直",
+	"一下",
+	"一点",
+	"东西",
+	"情况",
+	"方面",
+	"时候",
+	"现在",
+	"已经",
+	"还是",
+	"看看",
+	"觉得",
+	"还有",
+	"对吧",
+	"呢",
+	"吗",
+	"啊",
+	"呀",
+	"吧",
+	"了",
+	"的",
+	"吗",
+	"我",
+	"你",
+	"他",
+	"它",
+	"用户",
+	"随后",
+	"回复",
+	"回应",
+	"当时",
+	"产出",
+	"追问",
+	"确认",
+	"方案",
+	"会",
+	"这个",
+	"如何",
 ]);
 
 /** 从文本提取候选关键词（中文 2-6 字片段 + 英文/数字 token，去停用词） */
 function extractKeywords(text, minLen = 2) {
-  const out = new Set();
-  const s = String(text || "");
-  // 英文/数字 token
-  for (const m of s.match(/[A-Za-z][A-Za-z0-9_-]{1,19}/g) || []) {
-    if (!STOPWORDS.has(m.toLowerCase())) out.add(m);
-  }
-  // 中文 2-6 字片段（滑动窗口去停用）
-  const han = s.replace(/[^\u4e00-\u9fff]/g, "");
-  if (han.length >= minLen) {
-    for (let w = 2; w <= 6 && w <= han.length; w++) {
-      for (let i = 0; i + w <= han.length; i += Math.max(1, Math.floor(w / 2))) {
-        const g = han.slice(i, i + w);
-        if (!STOPWORDS.has(g)) out.add(g);
-      }
-    }
-  }
-  return [...out];
+	const out = new Set();
+	const s = String(text || "");
+	// 英文/数字 token
+	for (const m of s.match(/[A-Za-z][A-Za-z0-9_-]{1,19}/g) || []) {
+		if (!STOPWORDS.has(m.toLowerCase())) out.add(m);
+	}
+	// 中文 2-6 字片段（滑动窗口去停用）
+	const han = s.replace(/[^\u4e00-\u9fff]/g, "");
+	if (han.length >= minLen) {
+		for (let w = 2; w <= 6 && w <= han.length; w++) {
+			for (
+				let i = 0;
+				i + w <= han.length;
+				i += Math.max(1, Math.floor(w / 2))
+			) {
+				const g = han.slice(i, i + w);
+				if (!STOPWORDS.has(g)) out.add(g);
+			}
+		}
+	}
+	return [...out];
 }
 
 /** 从 train 学高频 2-3 字词空间（统计驱动，非模式匹配）：key 空间 = top-K 高频词，重叠率远高于全片段组合 */
 function buildWordSpace(pairs, topK = 50) {
-  const freq = {};
-  for (const p of pairs || []) {
-    if (!p || !p.topic) continue;
-    for (const k of extractKeywords(String(p.topic), 2)) {
-      if (k.length <= 3) freq[k] = (freq[k] || 0) + 1;
-    }
-  }
-  return Object.entries(freq)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, topK)
-    .map(([k]) => k);
+	const freq = {};
+	for (const p of pairs || []) {
+		if (!p || !p.topic) continue;
+		for (const k of extractKeywords(String(p.topic), 2)) {
+			if (k.length <= 3) freq[k] = (freq[k] || 0) + 1;
+		}
+	}
+	return Object.entries(freq)
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, topK)
+		.map(([k]) => k);
 }
 
 /** 追问类型键：命中词空间（wordSpace）中**最高频代表词**（wordSpace 按频次降序）——单代表词聚合：
@@ -67,27 +136,29 @@ function buildWordSpace(pairs, topK = 50) {
  * 条件熵恒 > 边际熵 → EIG 恒负）。无 wordSpace → 排序后第一短词（兼容单参调用）；
  * 无关键词 → "generic"。学习侧与评分侧共用。 */
 function typeKey(text, wordSpace) {
-  const kws = extractKeywords(String(text || ""), 2).filter((k) => k.length <= 3);
-  const uniq = [...new Set(kws)].sort();
-  if (!uniq.length) return "generic";
-  if (wordSpace && wordSpace.length) {
-    const hit = wordSpace.filter((w) => uniq.includes(w));
-    return hit.length ? hit[0] : "generic";
-  }
-  return uniq[0];
+	const kws = extractKeywords(String(text || ""), 2).filter(
+		(k) => k.length <= 3,
+	);
+	const uniq = [...new Set(kws)].sort();
+	if (!uniq.length) return "generic";
+	if (wordSpace && wordSpace.length) {
+		const hit = wordSpace.filter((w) => uniq.includes(w));
+		return hit.length ? hit[0] : "generic";
+	}
+	return uniq[0];
 }
 
 /** Shannon 熵（log2），输入 {key: count} */
 function entropy(dist) {
-  const vals = Object.values(dist || {});
-  const total = vals.reduce((a, b) => a + b, 0);
-  if (!total) return 0;
-  let h = 0;
-  for (const v of vals) {
-    const p = v / total;
-    if (p > 0) h -= p * Math.log2(p);
-  }
-  return h;
+	const vals = Object.values(dist || {});
+	const total = vals.reduce((a, b) => a + b, 0);
+	if (!total) return 0;
+	let h = 0;
+	for (const v of vals) {
+		const p = v / total;
+		if (p > 0) h -= p * Math.log2(p);
+	}
+	return h;
 }
 
 /**
@@ -101,43 +172,43 @@ function entropy(dist) {
  * @returns {{n, alpha, marginal: {y:count}, types: {typeKey: {y:count}}}}
  */
 function learnQuestionEIG(pairs, opts = {}) {
-  const { labelUserReply } = require("./extractor");
-  // α=0.15（轻平滑，防稀疏数据下条件熵>边际熵使 EIG 恒负）+ topK=100（词空间大，提高验证组命中率）
-  const alpha = opts.alpha ?? 0.15;
-  const wordSpace = buildWordSpace(pairs, opts.topK ?? 100);
-  const types = {};
-  const marginal = {};
-  let n = 0;
-  for (const p of pairs || []) {
-    if (!p || !p.topic) continue;
-    let y = labelUserReply(p.reply);
-    if (y === "unobservable") y = "no-response";
-    const t = typeKey(p.topic, wordSpace);
-    types[t] = types[t] || {};
-    types[t][y] = (types[t][y] || 0) + 1;
-    marginal[y] = (marginal[y] || 0) + 1;
-    n += 1;
-  }
-  return { n, alpha, wordSpace, marginal, types };
+	const { labelUserReply } = require("./extractor");
+	// α=0.15（轻平滑，防稀疏数据下条件熵>边际熵使 EIG 恒负）+ topK=100（词空间大，提高验证组命中率）
+	const alpha = opts.alpha ?? 0.15;
+	const wordSpace = buildWordSpace(pairs, opts.topK ?? 100);
+	const types = {};
+	const marginal = {};
+	let n = 0;
+	for (const p of pairs || []) {
+		if (!p || !p.topic) continue;
+		let y = labelUserReply(p.reply);
+		if (y === "unobservable") y = "no-response";
+		const t = typeKey(p.topic, wordSpace);
+		types[t] = types[t] || {};
+		types[t][y] = (types[t][y] || 0) + 1;
+		marginal[y] = (marginal[y] || 0) + 1;
+		n += 1;
+	}
+	return { n, alpha, wordSpace, marginal, types };
 }
 
 /** 对某类型计数算 EIG_norm = (H(边际) − H(条件|t)) / H(边际)；负值 clamp 0；H(边际)=0 → 0 */
 function eigForType(typeCounts, marginal, alpha = 1) {
-  const classes = Object.keys(marginal || {});
-  if (!classes.length) return 0;
-  const Hm = entropy(marginal);
-  if (Hm === 0) return 0;
-  const totalT = Object.values(typeCounts || {}).reduce((a, b) => a + b, 0);
-  if (totalT === 0) return 0;
-  const K = classes.length;
-  let hCond = 0;
-  for (const y of classes) {
-    const c = (typeCounts[y] || 0) + alpha;
-    const p = c / (totalT + alpha * K);
-    if (p > 0) hCond -= p * Math.log2(p);
-  }
-  const eig = (Hm - hCond) / Hm;
-  return Math.max(0, Math.round(eig * 100) / 100);
+	const classes = Object.keys(marginal || {});
+	if (!classes.length) return 0;
+	const Hm = entropy(marginal);
+	if (Hm === 0) return 0;
+	const totalT = Object.values(typeCounts || {}).reduce((a, b) => a + b, 0);
+	if (totalT === 0) return 0;
+	const K = classes.length;
+	let hCond = 0;
+	for (const y of classes) {
+		const c = (typeCounts[y] || 0) + alpha;
+		const p = c / (totalT + alpha * K);
+		if (p > 0) hCond -= p * Math.log2(p);
+	}
+	const eig = (Hm - hCond) / Hm;
+	return Math.max(0, Math.round(eig * 100) / 100);
 }
 
 /**
@@ -150,68 +221,107 @@ function eigForType(typeCounts, marginal, alpha = 1) {
  * @returns {{eig:number, basis:string}} eig∈[0,1]
  */
 function eigScore(questionText, opts = {}) {
-  const table = opts.eigTable;
-  if (!table || !table.n) {
-    return { eig: 0, basis: "无 EIG 表（冷启动）：不推荐追问" };
-  }
-  const t = typeKey(questionText, table.wordSpace);
-  const tc = table.types[t];
-  if (!tc) {
-    return { eig: 0, basis: `追问类型「${t.slice(0, 40) || "generic"}」未见（EIG=0，不推荐追问）` };
-  }
-  const eig = eigForType(tc, table.marginal, table.alpha ?? 1);
-  return { eig, basis: `类型「${t.slice(0, 40)}」EIG_norm=${eig}（n=${Object.values(tc).reduce((a, b) => a + b, 0)}）` };
+	const table = opts.eigTable;
+	if (!table || !table.n) {
+		return { eig: 0, basis: "无 EIG 表（冷启动）：不推荐追问" };
+	}
+	const t = typeKey(questionText, table.wordSpace);
+	const tc = table.types[t];
+	if (!tc) {
+		return {
+			eig: 0,
+			basis: `追问类型「${t.slice(0, 40) || "generic"}」未见（EIG=0，不推荐追问）`,
+		};
+	}
+	const eig = eigForType(tc, table.marginal, table.alpha ?? 1);
+	return {
+		eig,
+		basis: `类型「${t.slice(0, 40)}」EIG_norm=${eig}（n=${Object.values(tc).reduce((a, b) => a + b, 0)}）`,
+	};
 }
 
 /**
- * 构建关切词权重表（批判档案 15 类 + 跳跃档案 matchKeywords + 语义维度 20 类）
- * per-user：读该用户的 outputs 产物，代码不硬编码用户特征。
+ * 构建关切词权重表（批判档案 + 跳跃档案 matchKeywords + 维度词表）
+ * v28 per-user 接线，三通道：
+ *   (a) profile 内嵌档案（critiqueProfile/dimensions 数组，来自 buildProfile 产物）→ 直接消费，不碰文件；
+ *   (b) 显式文件（critiqueFile/dimFile）→ 只读该文件；
+ *   (c) 无参调用 → 默认档案扫描（作者离线评估路径保留，向后兼容 --score）。
+ * 显式传入非空对象但无档案字段 → 空关切表（不扫描默认档案，杜绝预设档案泄漏）。
  */
 function buildConcernProfile(opts = {}) {
-  const concerns = [];
-  const critFile =
-    opts.critiqueFile ||
-    path.join(__dirname, "..", "outputs", "user-critique-jump-profile.json");
-  const dimFile =
-    opts.dimFile || path.join(__dirname, "..", "outputs", "user-dimensions-llm.json");
-  if (fs.existsSync(critFile)) {
-    try {
-      const p = JSON.parse(fs.readFileSync(critFile, "utf8"));
-      for (const c of p.critiqueProfile || []) {
-        const words = new Set();
-        for (const e of c.typicalExpression || []) {
-          for (const k of extractKeywords(e, 2)) {
-            if (k.length >= 2 && k.length <= 8) words.add(k);
-          }
-        }
-        if (words.size > 0) {
-          concerns.push({ name: c.critiqueType, keywords: [...words], strength: strengthWeight(c.strength) });
-        }
-      }
-      for (const j of p.jumpProfile || []) {
-        const kw = (j.matchKeywords || []).filter((k) => k.length >= 2);
-        if (kw.length > 0) {
-          concerns.push({ name: j.jumpType, keywords: kw, strength: strengthWeight(j.strength) });
-        }
-      }
-    } catch (e) {
-      /* 档案损坏则跳过 */
-    }
-  }
-  if (fs.existsSync(dimFile)) {
-    try {
-      const dims = JSON.parse(fs.readFileSync(dimFile, "utf8"));
-      for (const d of dims) {
-        const kw = (d.keywords || []).filter((k) => k && k.length >= 2);
-        if (kw.length > 0) {
-          concerns.push({ name: d.name, keywords: kw, strength: 0.6 });
-        }
-      }
-    } catch (e) {
-      /* 跳过 */
-    }
-  }
-  return concerns;
+	const concerns = [];
+	// 默认档案扫描仅限无参调用（离线评估路径）；有参调用（含空对象）= 只用显式通道，不扫描默认档案
+	const defaultScan = arguments.length === 0;
+	const addCritique = (critiqueProfile) => {
+		for (const c of critiqueProfile || []) {
+			const words = new Set();
+			for (const e of c.typicalExpression || []) {
+				for (const k of extractKeywords(e, 2)) {
+					if (k.length >= 2 && k.length <= 8) words.add(k);
+				}
+			}
+			if (words.size > 0) {
+				concerns.push({
+					name: c.critiqueType,
+					keywords: [...words],
+					strength: strengthWeight(c.strength),
+				});
+			}
+		}
+	};
+	const addJump = (jumpProfile) => {
+		for (const j of jumpProfile || []) {
+			const kw = (j.matchKeywords || []).filter((k) => k.length >= 2);
+			if (kw.length > 0) {
+				concerns.push({
+					name: j.jumpType,
+					keywords: kw,
+					strength: strengthWeight(j.strength),
+				});
+			}
+		}
+	};
+	const addDims = (dims) => {
+		for (const d of dims || []) {
+			const kw = ((d && (d.keywords || d.words)) || []).filter(
+				(k) => k && k.length >= 2,
+			);
+			if (kw.length > 0) {
+				concerns.push({ name: d.name, keywords: kw, strength: 0.6 });
+			}
+		}
+	};
+	// (a) profile 内嵌档案
+	if (Array.isArray(opts.critiqueProfile)) addCritique(opts.critiqueProfile);
+	if (Array.isArray(opts.dimensions)) addDims(opts.dimensions);
+	// (b)/(c) 文件通道（显式文件或默认扫描）
+	const critFile =
+		opts.critiqueFile ||
+		(defaultScan
+			? path.join(__dirname, "..", "outputs", "user-critique-jump-profile.json")
+			: null);
+	const dimFile =
+		opts.dimFile ||
+		(defaultScan
+			? path.join(__dirname, "..", "outputs", "user-dimensions-llm.json")
+			: null);
+	if (critFile && fs.existsSync(critFile)) {
+		try {
+			const p = JSON.parse(fs.readFileSync(critFile, "utf8"));
+			addCritique(p.critiqueProfile || []);
+			addJump(p.jumpProfile || []);
+		} catch (e) {
+			/* 档案损坏则跳过 */
+		}
+	}
+	if (dimFile && fs.existsSync(dimFile)) {
+		try {
+			addDims(JSON.parse(fs.readFileSync(dimFile, "utf8")));
+		} catch (e) {
+			/* 跳过 */
+		}
+	}
+	return concerns;
 }
 
 /**
@@ -221,28 +331,31 @@ function buildConcernProfile(opts = {}) {
  * @returns {{pain:number, hitConcern:string|null, basis:string}}
  */
 function painPoint(questionText, concerns) {
-  let best = { pain: 0, hitConcern: null, hits: [] };
-  for (const c of concerns || []) {
-    const hits = [];
-    for (const kw of c.keywords) {
-      if (kw && questionText.includes(kw)) hits.push(kw);
-    }
-    if (hits.length > 0) {
-      // 命中比例归一 × 强度：命中 1 词即 0.5×strength，2 词以上接近满值
-      const ratio = Math.min(1, hits.length / Math.max(1, c.keywords.length) * 3);
-      const pain = Math.min(1, ratio) * c.strength;
-      if (pain > best.pain) {
-        best = { pain: Math.round(pain * 100) / 100, hitConcern: c.name, hits };
-      }
-    }
-  }
-  return {
-    pain: best.pain,
-    hitConcern: best.hitConcern,
-    basis: best.hitConcern
-      ? `命中关切「${best.hitConcern}」关键词 [${best.hits.join(", ")}]`
-      : "未命中已知关切维度",
-  };
+	let best = { pain: 0, hitConcern: null, hits: [] };
+	for (const c of concerns || []) {
+		const hits = [];
+		for (const kw of c.keywords) {
+			if (kw && questionText.includes(kw)) hits.push(kw);
+		}
+		if (hits.length > 0) {
+			// 命中比例归一 × 强度：命中 1 词即 0.5×strength，2 词以上接近满值
+			const ratio = Math.min(
+				1,
+				(hits.length / Math.max(1, c.keywords.length)) * 3,
+			);
+			const pain = Math.min(1, ratio) * c.strength;
+			if (pain > best.pain) {
+				best = { pain: Math.round(pain * 100) / 100, hitConcern: c.name, hits };
+			}
+		}
+	}
+	return {
+		pain: best.pain,
+		hitConcern: best.hitConcern,
+		basis: best.hitConcern
+			? `命中关切「${best.hitConcern}」关键词 [${best.hits.join(", ")}]`
+			: "未命中已知关切维度",
+	};
 }
 
 /**
@@ -258,50 +371,69 @@ function painPoint(questionText, concerns) {
  */
 /** 文本重复率估计：字符级唯一比例（低 = 高重复/复制粘贴）。0=无重复，1=全重复。 */
 function duplicateRatio(text) {
-  const s = String(text || "").replace(/\s+/g, "");
-  if (s.length < 20) return 0;
-  const unique = new Set(s).size;
-  return 1 - unique / s.length;
+	const s = String(text || "").replace(/\s+/g, "");
+	if (s.length < 20) return 0;
+	const unique = new Set(s).size;
+	return 1 - unique / s.length;
 }
 
 function answerQuality(reply, producer) {
-  const r = String(reply || "").trim();
-  if (!r) {
-    return { quality: 0, components: { information: 0, relevance: 0, authenticity: 0 }, flags: ["empty"] };
-  }
-  // (a) 信息量
-  const effectiveLen = r.replace(/[，。！？!?、\s]/g, "").length;
-  const lenScore = Math.min(1, effectiveLen / 40); // ≥40 字信息量足
-  const kws = extractKeywords(r, 2);
-  const longWords = kws.filter((k) => k.length >= 3).length;
-  const vocabScore = Math.min(1, longWords / 4); // ≥4 个长词
-  const hasNum = /\d/.test(r);
-  const hasList = /[•\-\d][.、)）]/.test(r) || r.includes("\n");
-  const hasCode = /[{}();=<>]/.test(r);
-  const structure = Math.min(1, (hasNum ? 1 : 0) + (hasList ? 1 : 0) + (hasCode ? 1 : 0));
-  const information = Math.round((0.4 * lenScore + 0.3 * vocabScore + 0.3 * structure) * 100) / 100;
+	const r = String(reply || "").trim();
+	if (!r) {
+		return {
+			quality: 0,
+			components: { information: 0, relevance: 0, authenticity: 0 },
+			flags: ["empty"],
+		};
+	}
+	// (a) 信息量
+	const effectiveLen = r.replace(/[，。！？!?、\s]/g, "").length;
+	const lenScore = Math.min(1, effectiveLen / 40); // ≥40 字信息量足
+	const kws = extractKeywords(r, 2);
+	const longWords = kws.filter((k) => k.length >= 3).length;
+	const vocabScore = Math.min(1, longWords / 4); // ≥4 个长词
+	const hasNum = /\d/.test(r);
+	const hasList = /[•\-\d][.、)）]/.test(r) || r.includes("\n");
+	const hasCode = /[{}();=<>]/.test(r);
+	const structure = Math.min(
+		1,
+		(hasNum ? 1 : 0) + (hasList ? 1 : 0) + (hasCode ? 1 : 0),
+	);
+	const information =
+		Math.round((0.4 * lenScore + 0.3 * vocabScore + 0.3 * structure) * 100) /
+		100;
 
-  // (b) 相关性：reply 与 producer 关键词共现率
-  const pkws = extractKeywords(String(producer || ""), 2);
-  const overlap = pkws.filter((k) => r.includes(k)).length;
-  const relevance = pkws.length > 0 ? Math.min(1, (overlap / Math.max(3, pkws.length)) * 2.5) : 0;
+	// (b) 相关性：reply 与 producer 关键词共现率
+	const pkws = extractKeywords(String(producer || ""), 2);
+	const overlap = pkws.filter((k) => r.includes(k)).length;
+	const relevance =
+		pkws.length > 0
+			? Math.min(1, (overlap / Math.max(3, pkws.length)) * 2.5)
+			: 0;
 
-  // (c) 真实性：steering/自动化编排特征 + 高重复率（复制粘贴）
-  const flags = [];
-  const STEERING_RE =
-    /(你的任务是|以下是你的任务|请执行|请完成|等待你的输出|task completed|progress update|UPDATE:|Task: |Mid-run steering|You are a delegated)/i;
-  const steering = STEERING_RE.test(r);
-  if (steering) flags.push("steering");
-  const dup = duplicateRatio(r);
-  if (dup > 0.8) flags.push("duplicated");
-  let authenticity = 1;
-  if (steering) authenticity = 0.15;
-  if (dup > 0.8) authenticity = Math.min(authenticity, 0.2);
+	// (c) 真实性：steering/自动化编排特征 + 高重复率（复制粘贴）
+	const flags = [];
+	const STEERING_RE =
+		/(你的任务是|以下是你的任务|请执行|请完成|等待你的输出|task completed|progress update|UPDATE:|Task: |Mid-run steering|You are a delegated)/i;
+	const steering = STEERING_RE.test(r);
+	if (steering) flags.push("steering");
+	const dup = duplicateRatio(r);
+	if (dup > 0.8) flags.push("duplicated");
+	let authenticity = 1;
+	if (steering) authenticity = 0.15;
+	if (dup > 0.8) authenticity = Math.min(authenticity, 0.2);
 
-  let quality = Math.round((0.35 * information + 0.35 * relevance + 0.3 * authenticity) * 100) / 100;
-  // 真实性缺陷封顶：steering/复制粘贴消息即使信息量大也不得高权重（不当评判基准）
-  if (steering || dup > 0.8) quality = Math.min(quality, 0.25);
-  return { quality, components: { information, relevance, authenticity }, flags };
+	let quality =
+		Math.round(
+			(0.35 * information + 0.35 * relevance + 0.3 * authenticity) * 100,
+		) / 100;
+	// 真实性缺陷封顶：steering/复制粘贴消息即使信息量大也不得高权重（不当评判基准）
+	if (steering || dup > 0.8) quality = Math.min(quality, 0.25);
+	return {
+		quality,
+		components: { information, relevance, authenticity },
+		flags,
+	};
 }
 
 /**
@@ -320,19 +452,30 @@ function answerQuality(reply, producer) {
  * @param {number|string|null} [goalAchievementScore] 0-100；第 4 维目标达成率（可选，缺失回退旧公式）
  * @returns {number|null} consistency 0-100
  */
-function synthesizeConsistency(matchScore, followupScore, answerExpectationScore, goalAchievementScore) {
+function synthesizeConsistency(
+	matchScore,
+	followupScore,
+	answerExpectationScore,
+	goalAchievementScore,
+) {
 	const m = Number(matchScore);
 	if (!Number.isFinite(m)) return null;
 	const f = Number(followupScore);
-	const a = Number.isFinite(Number(answerExpectationScore)) ? Number(answerExpectationScore) : 0;
+	const a = Number.isFinite(Number(answerExpectationScore))
+		? Number(answerExpectationScore)
+		: 0;
 	const g = Number(goalAchievementScore);
-	const hasGoal = Number.isFinite(g) && goalAchievementScore !== null && goalAchievementScore !== undefined;
+	const hasGoal =
+		Number.isFinite(g) &&
+		goalAchievementScore !== null &&
+		goalAchievementScore !== undefined;
 	if (!Number.isFinite(f) || f <= 0) {
 		// 非追问预测：收口质量由目标达成衡量（goal 存在）；否则 = match（旧行为）
 		if (hasGoal) return Math.round((0.75 * m + 0.25 * g) * 10) / 10;
 		return Math.round(m * 10) / 10;
 	}
-	if (hasGoal) return Math.round((0.45 * m + 0.25 * f + 0.15 * a + 0.15 * g) * 10) / 10;
+	if (hasGoal)
+		return Math.round((0.45 * m + 0.25 * f + 0.15 * a + 0.15 * g) * 10) / 10;
 	return Math.round((0.5 * m + 0.3 * f + 0.2 * a) * 10) / 10;
 }
 
@@ -344,36 +487,71 @@ function synthesizeConsistency(matchScore, followupScore, answerExpectationScore
  *   composite = (0.6·match + 0.4·value) × (0.4 + 0.6·answerQuality)；non-guidance 保持 match（附 answerQuality 供统计）
  */
 function evaluatePredictions(rows, opts = {}) {
-  const concerns = opts.concerns || buildConcernProfile();
-  const out = [];
-  for (const r of rows) {
-    const match = typeof r.consistency === "number" && Number.isFinite(r.consistency) ? r.consistency / 100 : null;
-    const cat = String(r.intentCategory || "");
-    const qText = String(r.predictedIntent || "");
-    const isGuidance = cat === "guidance" || (qText.includes("追问") && cat !== "accept" && cat !== "minor-change");
-    // 第 3 维：回答质量权重（低质量回答不当评判权重）
-    const aq = answerQuality(r.reply, r.producer);
-    const weight = aq.flags.includes("empty") ? 0 : Math.round((0.4 + 0.6 * aq.quality) * 100) / 100;
-    if (isGuidance) {
-      const nec = eigScore(String(r.producer || ""), { eigTable: opts.eigTable || null });
-      const pain = painPoint(qText, concerns);
-      const value = Math.round(nec.eig * pain.pain * 100) / 100;
-      const rawComposite = match === null ? value : 0.6 * match + 0.4 * value;
-      const composite = Math.round(rawComposite * weight * 100) / 100;
-      out.push({
-        id: r.id, match, necessity: nec, pain, value, composite,
-        category: "guidance", answerQuality: aq, weight, excluded: weight === 0,
-      });
-    } else {
-      out.push({
-        id: r.id, match,
-        necessity: null, pain: null, value: null,
-        composite: match,
-        category: cat || "non-guidance", answerQuality: aq, weight, excluded: weight === 0,
-      });
-    }
-  }
-  return out;
+	const concerns = opts.concerns || buildConcernProfile();
+	const out = [];
+	for (const r of rows) {
+		const match =
+			typeof r.consistency === "number" && Number.isFinite(r.consistency)
+				? r.consistency / 100
+				: null;
+		const cat = String(r.intentCategory || "");
+		const qText = String(r.predictedIntent || "");
+		const isGuidance =
+			cat === "guidance" ||
+			(qText.includes("追问") && cat !== "accept" && cat !== "minor-change");
+		// 第 3 维：回答质量权重（低质量回答不当评判权重）
+		const aq = answerQuality(r.reply, r.producer);
+		const weight = aq.flags.includes("empty")
+			? 0
+			: Math.round((0.4 + 0.6 * aq.quality) * 100) / 100;
+		if (isGuidance) {
+			const nec = eigScore(String(r.producer || ""), {
+				eigTable: opts.eigTable || null,
+			});
+			const pain = painPoint(qText, concerns);
+			const value = Math.round(nec.eig * pain.pain * 100) / 100;
+			const rawComposite = match === null ? value : 0.6 * match + 0.4 * value;
+			const composite = Math.round(rawComposite * weight * 100) / 100;
+			out.push({
+				id: r.id,
+				match,
+				necessity: nec,
+				pain,
+				value,
+				composite,
+				category: "guidance",
+				answerQuality: aq,
+				weight,
+				excluded: weight === 0,
+			});
+		} else {
+			out.push({
+				id: r.id,
+				match,
+				necessity: null,
+				pain: null,
+				value: null,
+				composite: match,
+				category: cat || "non-guidance",
+				answerQuality: aq,
+				weight,
+				excluded: weight === 0,
+			});
+		}
+	}
+	return out;
 }
 
-module.exports = { eigScore, learnQuestionEIG, typeKey, eigForType, entropy, painPoint, answerQuality, evaluatePredictions, synthesizeConsistency, buildConcernProfile, extractKeywords };
+module.exports = {
+	eigScore,
+	learnQuestionEIG,
+	typeKey,
+	eigForType,
+	entropy,
+	painPoint,
+	answerQuality,
+	evaluatePredictions,
+	synthesizeConsistency,
+	buildConcernProfile,
+	extractKeywords,
+};
