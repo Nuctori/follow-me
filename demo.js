@@ -1750,4 +1750,50 @@ console.log(`PASS  chainify: QA=${chain.qaCount} 段=${chain.segmentCount} 骨�
 	console.log("PASS  anchors-v2: 8 锚点 + verdict 硬化映射 + 3 校准样本 + prompt 注入");
 }
 
+// ===== 自适应 3-judge 多数决协议（scripts/majority-judge.js，测量可信度）=====
+section("自适应 3-judge 多数决");
+{
+	const { isDivergent, majorityResolve, normVerdict, mergeJudgeShards, resolveMajority } = require("./scripts/majority-judge");
+// verdict 归一化（partially ≡ partially-aligned——κ 误算根因）
+assert.ok(normVerdict("partially") === "partially-aligned", `归一化：partially→partially-aligned（got ${normVerdict("partially")}）`);
+assert.ok(normVerdict("partially-aligned") === "partially-aligned", "归一化幂等");
+assert.ok(normVerdict("under-specified") === "under-specified" && normVerdict("under") === "under-specified", "under-specified 透传/缩写");
+// 分歧判定（需第 3 judge）：verdict 档位不同
+assert.ok(isDivergent({ id: "a", verdict: "consistent", consistency: 85 }, { id: "a", verdict: "partially-aligned", consistency: 60 }) === true, "verdict 不同 → need-third");
+// 分歧判定：同档位但分数差 >10（边界带）
+assert.ok(isDivergent({ id: "b", verdict: "consistent", consistency: 85 }, { id: "b", verdict: "consistent", consistency: 72 }) === true, "分数差>10 → need-third");
+// 一致：同档位且分数差 ≤10 → 不触发第 3 judge
+assert.ok(isDivergent({ id: "c", verdict: "consistent", consistency: 85 }, { id: "c", verdict: "consistent", consistency: 80 }) === false, "同档位分数差≤10 → 不触发");
+// 缺 judge 行 → 分歧（需补判）
+assert.ok(isDivergent(null, { id: "d", verdict: "consistent", consistency: 80 }) === true, "缺行 → need-third");
+// 多数决：2 一致即多数 + 中位数 consistency
+	const mjR1 = majorityResolve({ id: "e", verdict: "consistent", consistency: 85 }, { id: "e", verdict: "consistent", consistency: 82 }, { id: "e", verdict: "partially-aligned", consistency: 60 });
+	assert.ok(mjR1.majorityVerdict === "consistent" && mjR1.votes === 3, `多数决 2/3 → consistent（got ${mjR1.majorityVerdict}）`);
+	assert.ok(mjR1.medianConsistency === 82, `中位数 consistency=82（got ${mjR1.medianConsistency}）`);
+	// 2 judge 一致（无第 3 judge 参与）
+	const mjR2 = majorityResolve({ id: "f", verdict: "misaligned", consistency: 40 }, { id: "f", verdict: "misaligned", consistency: 45 });
+	assert.ok(mjR2.majorityVerdict === "misaligned" && mjR2.votes === 2, "2 judge 一致 → misaligned");
+	// 三方全不同 → 中位数档位机械映射（verdict 硬化）
+	const mjR3 = majorityResolve({ id: "g", verdict: "consistent", consistency: 85 }, { id: "g", verdict: "partially-aligned", consistency: 60 }, { id: "g", verdict: "misaligned", consistency: 30 });
+	assert.ok(mjR3.majorityVerdict === "partially-aligned", `三方全不同 → 中位数档位（60→partially-aligned，got ${mjR3.majorityVerdict}）`);
+	assert.ok(mjR3.medianConsistency === 60, "三方全不同中位数=60");
+	const mjM1 = mergeJudgeShards(
+		[{ id: "1", verdict: "consistent", consistency: 85 }, { id: "2", verdict: "partially-aligned", consistency: 62 }],
+		[{ id: "1", verdict: "consistent", consistency: 80 }, { id: "2", verdict: "misaligned", consistency: 40 }],
+	);
+	assert.ok(mjM1.stats.total === 2 && mjM1.stats.divergent === 1, `merge：2 样本 1 分歧（got ${JSON.stringify(mjM1.stats)}）`);
+	assert.ok(mjM1.stats.costRatio === 2.5, `成本比 = 2 + 0.5 触发率 = 2.5（got ${mjM1.stats.costRatio}）`);
+	// resolveMajority：分歧样本第 3 judge 打破平局
+	const mjRes = resolveMajority(
+		[{ id: "1", verdict: "consistent", consistency: 85 }, { id: "2", verdict: "partially-aligned", consistency: 62 }],
+		[{ id: "1", verdict: "consistent", consistency: 80 }, { id: "2", verdict: "misaligned", consistency: 40 }],
+		[{ id: "2", verdict: "partially-aligned", consistency: 55 }],
+	);
+	assert.ok(mjRes.rows.length === 2, "resolve 2 行");
+	const mjRow2 = mjRes.rows.find((r) => r.id === "2");
+	assert.ok(mjRow2.majorityVerdict === "partially-aligned" && mjRow2.medianConsistency === 55, `分歧样本第 3 judge 打破平局（got ${mjRow2.majorityVerdict}/${mjRow2.medianConsistency}）`);
+	assert.ok(mjRes.stats.majorityAgreeRate === 1, "多数决收敛率 100%");
+	console.log("PASS  majority-judge: 归一化/分歧判定/多数决/中位数/成本比/收敛率全通过");
+}
+
 console.log("\n✅ 全部自检通过。临时文件:", tmp);

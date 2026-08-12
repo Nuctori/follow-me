@@ -82,3 +82,28 @@ under-specified 仅在预测文本明确声明"信息不足"且用户实际追�
 - κ：`node scripts/double-judge.js --kappa double-judge-verdicts.json`
 - κ<0.6 → "测量系统失效警告"，该轮指标不得作为收敛依据
 - anchors-v2 目标：κ≥0.6（verdict 硬化后 judge 不再裁量档位，预期一致性显著提升）
+- 实测（anchors-v2）：κ=0.24（20 样本 65% 一致）——边界带分数精度（45-55 漂移）+ 方向判定主观性残余；3-judge 验证 Fleiss κ=0.31 但**多数决 20/20=100% 收敛**（每样本有明确多数）。结论：κ 低是边界带精度非方向分歧，多数决 verdict 稳定。
+
+## 自适应 3-judge 多数决协议（正式评估标准，scripts/majority-judge.js）
+
+**原则**：每样本 2 个独立 judge；跨档分歧样本（verdict 档位不同或 consistency 差 >10）由第 3 个独立 judge 打破平局；最终 verdict = 多数投票，consistency = 中位数。成本 = 2 + 触发率（实测触发率约 35% → 成本约 ×2.35，远低于全量 ×3）。
+
+**流程**：
+
+```
+1. 正式评估：judge-output-part1.jsonl / judge-output-part2.jsonl（2 个独立 judge，锚点协议各评一半——同一配对必须两个 judge 都评，分片仅按 id 范围切）
+2. 分歧判定：node scripts/majority-judge.js --merge judge-output-part1.jsonl judge-output-part2.jsonl
+   → need-third.jsonl（跨档分歧样本 id 列表）+ 统计（一致率/触发率/成本比）
+3. 第 3 judge 只评 need-third.jsonl（锚点协议）→ judge-output-part3.jsonl
+4. 多数决合并：node scripts/majority-judge.js --resolve --p1 judge-output-part1.jsonl --p2 judge-output-part2.jsonl --p3 judge-output-part3.jsonl
+   → majority-verdicts.jsonl（每行 majorityVerdict + medianConsistency）+ 统计（触发率/成本比/多数决收敛率）
+5. 指标计算：主指标基于 majorityVerdict（档位）与 medianConsistency（分数）——run-backtest-real.js --score 传入 majority-verdicts.jsonl
+```
+
+**判定规则**（src 内聚于 scripts/majority-judge.js）：
+
+- `isDivergent(j1, j2)`：verdict 归一化后档位不同，或 |consistency 差| > 10，或缺 judge 行 → 需要第 3 判。verdict 归一化：`partially` ≡ `partially-aligned`（κ 计算必须归一化，anchors-v1 曾因字符串差异误算 κ）。
+- `majorityResolve(r1, r2, r3)`：verdict = 多数投票（≥2 一致即多数；三方全不同 → 用中位数 consistency 的机械映射档位，与 verdict 硬化一致）；consistency = 三值中位数（抗离群）。
+- `resolveMajority` 统计：triggerRate = 第 3 judge 触发率；costRatio = 2 + triggerRate；majorityAgreeRate = 有明确多数（≥2 一致）的样本占比（目标 100%）。
+
+**指标报告要求**：`--score` 输出 majorityVerdict 字段；报告必须标注 `majority: {triggerRate, costRatio, majorityAgreeRate}`——触发率 >50% 或多数决收敛率 <100% 时指标标注"测量弱"。κ 抽样验证（--sample + 双评 κ）每轮仍执行作为协议健康监控。

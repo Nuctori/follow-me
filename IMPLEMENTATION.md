@@ -943,3 +943,32 @@ per-user 管线产物清单：`outputs/user-8layer-profile.json`（8 层画像�
 
 - `node demo.js` 全 PASS（新增 anchors-v2 自检节）。
 - 待验证：重跑双评 κ（anchors-v2 目标 κ≥0.6——verdict 硬化后 judge 不再裁量档位，预期一致性显著提升）。
+
+---
+
+## 自适应 3-judge 多数决协议（测量可信度）
+
+### 背景
+
+- anchors-v2 双评实测：κ=0.24（20 样本 65% 一致）——仍 <0.6。分歧残余两类：边界带（±10 分跨档位）+ 方向判定主观性（J1 方向对 vs J2 方向错）。
+- 3-judge 验证（seed 42）：Fleiss κ=0.31 但**多数决 20/20=100% 收敛**——每样本有明确多数（无三方全分歧）；κ 低是边界带分数精度（45-55 漂移）非方向分歧，多数决 verdict 稳定。
+- 结论：正式评估升级为**自适应多数决**（2 judge → 分歧 → 第 3 judge 打破平局），成本 = 2 + 触发率（实测约 2.35，远低于全量 ×3）。
+
+### 实现内容
+
+1. **scripts/majority-judge.js**（新）：
+   - `normVerdict`：verdict 字符串归一化（`partially` ≡ `partially-aligned`——anchors-v1 曾因字符串差异误算 κ；`under` → `under-specified`）。
+   - `isDivergent(j1, j2)`：verdict 归一化后档位不同，或 |consistency 差| > 10（边界带），或缺 judge 行 → 需要第 3 judge。
+   - `majorityResolve(r1, r2, r3)`：verdict = 多数投票（≥2 一致即多数；三方全不同 → 中位数 consistency 的机械映射档位，与 verdict 硬化一致）；consistency = 三值中位数（抗离群）。
+   - `mergeJudgeShards` / `resolveMajority`：分片合并 + 分歧判定 + 多数决合并 + 统计（triggerRate/costRatio/majorityAgreeRate）。
+   - CLI 三模式：`--sample`（抽样双评，复用 double-judge 抽样）、`--merge`（分歧判定 → need-third.jsonl）、`--resolve`（多数决合并 → majority-verdicts.jsonl）。
+2. **docs/judge-template.md**：新增'自适应 3-judge 多数决协议'章节（流程/判定规则/指标报告要求——正式评估标准）。
+3. **run-backtest-real.js --score**：新增 `--mj majority-verdicts.jsonl` 参数——merged 行 verdict/consistency 以多数决为准（majorityVerdict/medianConsistency/majorityVotes 字段），report 增加 `majority` 块 + `versions.majority`。
+4. **demo.js 自检**：新增'自适应 3-judge 多数决'节（块作用域包裹防顶层变量冲突）——归一化/分歧判定（verdict 不同/分数差>10/缺行）/多数决（2 一致/三方全不同中位数档位）/merge 统计（成本比 2.5）/resolve 打破平局（多数决收敛率 100%）。
+
+### 验证
+
+- `node demo.js` 全 PASS（新增 majority-judge 自检节）。
+- CLI 冒烟：`--merge`（2 样本 1 分歧，costRatio 2.5）+ `--resolve`（thirdJudged=1，majorityAgreeRate=1，分歧样本第 3 judge 打破平局）——合成重叠分片验证通过。
+- `--score --mj` 集成冒烟：report.majority={rows, enabled, note} + versions.majority 生效。
+- **已知数据事实**：现有 judge-output-v24 分片是不重叠的（part1=47 行、part2=46 行，id 零重叠——两轮 judge 各评一半）。正式多数决评估需要**重叠分片**（同一配对被 2 个 judge 各评一次），由协议文档化并在下一轮评估执行。

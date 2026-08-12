@@ -20,8 +20,10 @@ const seedIdx = args.indexOf("--seed");
 const seedFile = seedIdx >= 0 && args[seedIdx + 1] ? args[seedIdx + 1] : null;
 const po2Idx = args.indexOf("--po");
 const joIdx = args.indexOf("--jo");
-const scoreMode = args.includes("--score");
 const outIdx = args.indexOf("--out");
+const scoreMode = args.includes("--score");
+const majorityIdx = args.indexOf("--mj");
+const majorityFile = majorityIdx >= 0 && args[majorityIdx + 1] ? args[majorityIdx + 1] : null;
 const poFiles = po2Idx >= 0 && args[po2Idx + 1] ? args[po2Idx + 1].split(",") : null;
 const joFiles = joIdx >= 0 && args[joIdx + 1] ? args[joIdx + 1].split(",") : null;
 const rest = args.filter(
@@ -31,7 +33,8 @@ const rest = args.filter(
 		!(seedIdx >= 0 && (a === "--seed" || a === args[seedIdx + 1])) &&
 		!(po2Idx >= 0 && (a === "--po" || a === args[po2Idx + 1])) &&
 		!(joIdx >= 0 && (a === "--jo" || a === args[joIdx + 1])) &&
-		!(outIdx >= 0 && (a === "--out" || a === args[outIdx + 1])),
+		!(outIdx >= 0 && (a === "--out" || a === args[outIdx + 1])) &&
+		!(majorityIdx >= 0 && (a === "--mj" || a === args[majorityIdx + 1])),
 );
 const sessionsDir = rest[0] || "C:/Users/Nuctori/.pi/agent/sessions";
 const splitRatio = rest[1] ? parseFloat(rest[1]) : 0.8;
@@ -186,12 +189,19 @@ if (chainsMode) {
 		}
 		const merged = [];
 		let noPred = 0, noJudge = 0;
+		// 自适应多数决（--mj majority-verdicts.jsonl）：verdict/consistency 以多数决为准（2 judge → 分歧 → 第 3 judge）
+		const mjById = {};
+		if (majorityFile && fs.existsSync(majorityFile)) {
+			for (const r of rd(majorityFile)) if (r && r.id) mjById[r.id] = r;
+		}
+		const mjKeys = Object.keys(mjById);
 		for (const r of inp) {
 			const p = pred[r.id];
 			const j = judge[r.id];
 			if (!p) noPred++;
 			if (!j) noJudge++;
 			const ji = judgeInputById[r.id] || {};
+			const mj = mjById[r.id] || null;
 			merged.push({
 				id: r.id,
 				producer: r.producer,
@@ -199,8 +209,12 @@ if (chainsMode) {
 				predictedIntent: p ? p.predictedIntent : "",
 				intentCategory: p ? p.intentCategory : "",
 				confidence: p ? p.confidence : null,
-				consistency: j ? j.consistency : null,
-				verdict: j ? j.verdict : null,
+				// 多数决优先：majorityVerdict/medianConsistency 覆盖单 judge 的 verdict/consistency
+				consistency: mj ? mj.medianConsistency : j ? j.consistency : null,
+				verdict: mj ? mj.majorityVerdict : j ? j.verdict : null,
+				majorityVerdict: mj ? mj.majorityVerdict : null,
+				medianConsistency: mj ? mj.medianConsistency : null,
+				majorityVotes: mj ? mj.votes : null,
 				infoScore: Number(r.infoScore) || null,
 				relatedHistory: r.relatedHistory,
 				sessionId: r.sessionId,
@@ -249,10 +263,18 @@ if (chainsMode) {
 	const macroMicroDelta = macroMean !== null && microMean !== null ? Math.round(Math.abs(macroMean - microMean) * 1000) / 1000 : null;
 	const unobservableCount = excludedEmpty;
 	const observableRate = rows.length ? Math.round((1 - unobservableCount / rows.length) * 1000) / 1000 : null;
-	const report = {
-		mode: "EIG+PMI 数学评分 + 回答质量权重（第 3 维）",
-		formula: "anchors-v1-fixed",
-		versions: { pred: predVer, judge: judgeVer },
+		const report = {
+			mode: "EIG+PMI 数学评分 + 回答质量权重（第 3 维）",
+			formula: "anchors-v2-fixed",
+			versions: { pred: predVer, judge: judgeVer, majority: mjKeys.length ? majorityFile : null },
+			majority: mjKeys.length
+				? {
+					rows: mjKeys.length,
+					// 触发率/成本比由 majority-judge --resolve 输出，此处仅标注是否启用
+					enabled: true,
+					note: "verdict=多数投票，consistency=中位数（scripts/majority-judge.js --resolve）",
+				}
+				: null,
 		inputs: {
 			predictInput: path.join(outDir, "predict-input.jsonl"),
 			predictFiles: predFiles,
