@@ -228,7 +228,7 @@ Cold-start keyword scoring + per-user naive Bayes (trained by `buildProfile` fro
 
 ## 10. License · Contributing · Docs
 
-- **License**: MIT (LICENSE)
+- **License**: MITNC-1.0 (LICENSE)
 - **Docs**:
   - `DESIGN.md` — design document (four-layer intent model / gap loop / layered architecture)
   - `REQUIREMENTS.md` — requirements v0.2 (FR-01..21 / multi-role audit adjudication / YAGNI)
@@ -241,4 +241,4 @@ Cold-start keyword scoring + per-user naive Bayes (trained by `buildProfile` fro
 
 ---
 
-MIT © Nuctori
+MITNC-1.0 © Nuctori

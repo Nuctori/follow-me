@@ -228,7 +228,7 @@ consistent 25% · n=72（验证组 12 会话）
 
 ## 10. 许可证 · 贡献 · 文档索引
 
-- **License**：MIT（LICENSE）
+- **License**：MITNC-1.0（LICENSE）
 - **文档**：
   - `DESIGN.md` — 设计文档（四层意图模型/缺口回路/分层架构）
   - `REQUIREMENTS.md` — 需求 v0.2（FR-01..21/多角色审计裁决/YAGNI）
@@ -241,4 +241,4 @@ consistent 25% · n=72（验证组 12 会话）
 
 ---
 
-MIT © Nuctori
+MITNC-1.0 © Nuctori
